@@ -51,16 +51,23 @@ function typescriptSyntax(node) {
   return ts.forEachChild(node, typescriptSyntax);
 }
 
-function uninitializedConst(node) {
+function missingInitializer(node) {
   if (node.flags & ts.NodeFlags.Ambient) return;
-  if (ts.isVariableDeclarationList(node) && node.flags & ts.NodeFlags.Const) {
+  if (ts.isVariableDeclarationList(node)) {
     const loop = ts.isForInStatement(node.parent) || ts.isForOfStatement(node.parent);
     if (!loop || node.declarations.length !== 1) {
-      const constant = node.declarations.find(declaration => !declaration.initializer);
-      if (constant) return constant;
+      for (const declaration of node.declarations) {
+        if (declaration.initializer) continue;
+        if (ts.isBindingPattern(declaration.name)) {
+          return { declaration, message: "destructuring declarations must be initialized" };
+        }
+        if (node.flags & ts.NodeFlags.Const) {
+          return { declaration, message: "const declarations must be initialized" };
+        }
+      }
     }
   }
-  return ts.forEachChild(node, uninitializedConst);
+  return ts.forEachChild(node, missingInitializer);
 }
 
 function parsed(fileName, text, scriptKind, firstLine = 1) {
@@ -77,10 +84,10 @@ function parsed(fileName, text, scriptKind, firstLine = 1) {
       throw new Error(`line ${line}: TypeScript syntax is only allowed in TypeScript files`);
     }
   }
-  const constant = !source.isDeclarationFile && uninitializedConst(source);
-  if (constant) {
-    const line = source.getLineAndCharacterOfPosition(constant.getStart(source)).line + firstLine;
-    throw new Error(`line ${line}: const declarations must be initialized`);
+  const missing = !source.isDeclarationFile && missingInitializer(source);
+  if (missing) {
+    const line = source.getLineAndCharacterOfPosition(missing.declaration.getStart(source)).line + firstLine;
+    throw new Error(`line ${line}: ${missing.message}`);
   }
   return source;
 }
