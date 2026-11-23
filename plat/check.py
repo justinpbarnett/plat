@@ -1,10 +1,11 @@
 import difflib
 import json
 import re
-from pathlib import Path, PureWindowsPath
-from posixpath import dirname, normpath
+from pathlib import Path
+from posixpath import basename, dirname, normpath, splitext
 
 from plat import store
+from plat.files import LANGUAGES as SOURCE_LANGUAGES
 
 MAX_SHOWN = 50
 MAX_ROLE_LENGTH = 120
@@ -20,8 +21,11 @@ GENERALIZATION_BASE_KINDS = {
     "enum": ["class", "enum"],
     "record": ["record"],
 }
-MODULE_LANGUAGES = ["python", "typescript", "javascript", "vue"]
+WEB_LANGUAGES = ["typescript", "javascript", "vue"]
+MODULE_LANGUAGES = ["python", *WEB_LANGUAGES]
 LANGUAGES = [*MODULE_LANGUAGES, "csharp"]
+WEB_ID_SUFFIX = r"~(?:[2-9]|[1-9][0-9]+)"
+UNKNOWN_PARENT = object()
 ELEMENT_HIDDEN = ["test", "private", "dunder"]
 MEMBER_HIDDEN = ["private", "dunder"]
 VISIBILITIES = ["+", "-", "#", "~"]
@@ -58,6 +62,8 @@ class Problems:
         self.found: list[str] = []
         self.elements: dict = {}
         self.component_ids: set[str] = set()
+        self.namespaces: set[str] = set()
+        self.sources: SourcePackages
 
     def add(self, path: str, problem: str, fix: str, suggestion: str | None = None) -> None:
         guess = f' did you mean {quoted(suggestion)}?' if suggestion else ""
@@ -175,25 +181,30 @@ def check_member(problems: Problems, path: str, member, owner_kind, owner_source
         problems.require_line(f"{path}.line", member["line"])
 
 
-def check_parent(problems: Problems, element_id: str, path: str, element: dict) -> None:
-    parent_path = f"{path}.parent"
+def check_parent(problems: Problems, element_id: str, path: str, element: dict, expected) -> bool:
     requires_package = element.get("kind") in CLASSIFIER_KINDS and element.get("language") != "csharp"
     fix = "Set the id of the enclosing package." if requires_package else "Set the id of the enclosing package, or null at the top."
+    if expected is not UNKNOWN_PARENT:
+        fix = f"Set it to {quoted(expected)}."
     if "parent" not in element:
-        problems.add(parent_path, "the key is missing", fix)
-        return
+        problems.add(path, "the key is missing", fix)
+        return False
     parent = element["parent"]
-    if parent is None:
-        if requires_package:
-            problems.add(parent_path, "only classifiers in the C# global namespace can have a null parent", fix)
-        return
-    if not isinstance(parent, str) or parent not in problems.elements:
-        candidates = (candidate for candidate in ids_of_kinds(problems, ["package"]) if candidate != element_id)
-        problems.missing_id(parent_path, parent, fix, candidates)
-        return
-    if not is_package(problems, parent):
+    candidates = (candidate for candidate in ids_of_kinds(problems, ["package"]) if candidate != element_id)
+    if expected is not UNKNOWN_PARENT:
+        candidates = (expected,) if expected is not None else ()
+    if parent is not None and (not isinstance(parent, str) or parent not in problems.elements):
+        problems.missing_id(path, parent, fix, candidates)
+    elif parent is not None and not is_package(problems, parent):
         kind = kind_of(problems, parent)
-        problems.add(parent_path, f"{quoted(parent)} is a {kind}, not a package", fix)
+        problems.add(path, f"{quoted(parent)} is a {kind}, not a package", fix, problems.closest(parent, candidates))
+    elif expected is not UNKNOWN_PARENT and parent != expected:
+        problems.add(path, f"the enclosing package is {quoted(expected)}", fix)
+    elif parent is None and requires_package:
+        problems.add(path, "only classifiers in the C# global namespace can have a null parent", fix)
+    else:
+        return True
+    return False
 
 
 def check_parent_cycles(problems: Problems) -> None:
@@ -210,80 +221,370 @@ def check_parent_cycles(problems: Problems) -> None:
             parent = problems.elements[parent].get("parent")
 
 
-def check_source_path(problems: Problems, path: str, value) -> None:
+def check_source_path(problems: Problems, path: str, value, *, directory_allowed: bool = False) -> bool:
     if not problems.require_string(path, value):
-        return
+        return False
     normalized = normpath(value)
-    if value.startswith("/") or "\\" in value or "\0" in value or PureWindowsPath(value).drive or normalized == ".." or normalized.startswith("../"):
+    if value.startswith("/") or "\\" in value or "\0" in value or re.match(r"^[a-zA-Z]:/", value) or normalized == ".." or normalized.startswith("../"):
         problems.add(path, f"{quoted(value)} is not a repository-relative path with forward slashes", "Use a path from the repository root with forward slashes.")
+        return False
+    if normalized == "." and not directory_allowed:
+        problems.add(path, f"{quoted(value)} resolves to the repository directory", "Use the path of the source file.")
+        return False
+    return True
 
 
 def check_source_override(problems: Problems, path: str, value, default) -> None:
-    check_source_path(problems, path, value)
-    if isinstance(value, str) and isinstance(default, str) and normpath(value) == normpath(default):
+    if check_source_path(problems, path, value) and isinstance(default, str) and normpath(value) == normpath(default):
         problems.add(path, "the path repeats the element's source file", "Remove the override; set it only for a declaration in a different file.")
 
 
-def package_can_enclose(package: dict, element: dict) -> bool:
-    language, package_language = element.get("language"), package.get("language")
-    if "csharp" in (language, package_language):
-        return language in (None, "csharp") and package_language in (None, "csharp")
-    source, package_source = element.get("path"), package.get("path")
-    if not isinstance(source, str) or not isinstance(package_source, str):
-        return True
-    source, package_source = normpath(source), normpath(package_source)
-    return package_source == (dirname(source) or ".") or (element["kind"] != "package" and package_source == source)
-
-
-def enclosing_ids(problems: Problems, element_id: str, element: dict) -> tuple[str | None, str | None]:
-    language, is_classifier = element.get("language"), element["kind"] != "package"
-    outer_id = None
+def prefixes(element_id: str):
     prefix = element_id.rpartition(".")[0]
     while prefix:
-        kind = kind_of(problems, prefix)
-        if kind == "package" and package_can_enclose(problems.elements[prefix], element):
-            return outer_id, prefix
-        if is_classifier and outer_id is None and kind in CLASSIFIER_KINDS and (kind != "utility" or language == "csharp"):
-            if problems.elements[prefix].get("language") == language:
-                outer_id = prefix
+        yield prefix
         prefix = prefix.rpartition(".")[0]
-    return outer_id, None
 
 
-def check_enclosure(problems: Problems, path: str, element_id: str, element: dict, package_id, outer_id) -> None:
-    if element["parent"] != package_id:
-        problem = f"the enclosing package is {quoted(package_id)}"
-        if outer_id is not None:
-            problem = f"a nested type must share the package of {quoted(outer_id)}"
-        problems.add(f"{path}.parent", problem, f"Set it to {quoted(package_id)}.")
-    expected_name = element_id.removeprefix(f"{package_id}.") if package_id is not None else element_id
-    if element["name"] != expected_name:
-        problem = "a nested type must include the name of its outer type" if outer_id is not None else "the name must be relative to its enclosing package"
-        problems.add(f"{path}.name", problem, f"Set it to {quoted(expected_name)}.")
+def namespace_ids(problems: Problems) -> set[str]:
+    namespaces = set()
+    for element_id, element in problems.elements.items():
+        if not isinstance(element, dict) or element.get("language") != "csharp":
+            continue
+        if element.get("kind") == "package":
+            namespaces.add(element_id)
+        for prefix in prefixes(element_id):
+            if is_package(problems, prefix) and problems.elements[prefix].get("language") in (None, "csharp"):
+                namespaces.add(prefix)
+    for element_id in sorted(problems.elements):
+        prefix, _, name = element_id.rpartition(".")
+        if prefix in namespaces and is_package(problems, element_id):
+            element = problems.elements[element_id]
+            if element.get("language") is None and element.get("name") == name:
+                namespaces.add(element_id)
+    return namespaces
 
 
-def check_qualified_id(problems: Problems, path: str, element_id: str, element: dict) -> None:
-    parent, language, name = element["parent"], element.get("language"), element["name"]
-    is_package_element = element["kind"] == "package"
-    if parent is None and not is_package_element and language != "csharp":
+def web_index(source: str) -> bool:
+    return basename(source).lower() in ("index.ts", "index.js")
+
+
+def web_collision_id_matches(element_id: str, base_id: str, extension: str = "") -> bool:
+    base = re.escape(base_id)
+    if extension:
+        base += f"(?:{re.escape(extension)})?"
+    return re.fullmatch(f"{base}(?:{WEB_ID_SUFFIX})?", element_id) is not None
+
+
+def element_language(element: dict):
+    language, source = element.get("language"), element.get("path")
+    if language is None and element["kind"] == "package" and isinstance(source, str):
+        return SOURCE_LANGUAGES.get(splitext(normpath(source))[1].lower())
+    return language
+
+
+def python_package_id(location: str) -> str:
+    return "__init__" if location == "." else location.replace("/", ".")
+
+
+def module_id_from_key(element_id: str, kind: str, language: str, candidates: set[str]) -> str | None:
+    if kind == "utility":
+        key = re.sub(f"{WEB_ID_SUFFIX}$", "", element_id) if language in WEB_LANGUAGES else element_id
+        module_id, suffix, tail = key.rpartition(":utility")
+        return module_id if suffix and not tail and module_id in candidates else None
+    return next((prefix for prefix in prefixes(element_id) if prefix in candidates), None)
+
+
+def matches_directory_alias(element_id: str, kind: str, language: str, source: str, directories: set[str]) -> bool:
+    for package_id in directories:
+        prefix = package_prefix(package_id, language)
+        if language == "vue" and kind != "utility":
+            stem, extension = splitext(basename(source))
+            if web_collision_id_matches(element_id, prefix + stem, extension):
+                return True
+        if language in WEB_LANGUAGES and web_index(source):
+            alias = re.escape(prefix + basename(source))
+            tail = f":utility(?:{WEB_ID_SUFFIX})?" if kind == "utility" else r"\..+"
+            if re.fullmatch(f"{alias}(?:{WEB_ID_SUFFIX})?{tail}", element_id):
+                return True
+    return False
+
+
+class SourcePackages:
+    def __init__(self, elements: dict):
+        self.elements = elements
+        self.by_path: dict[str, set[str]] = {}
+        self.pathless: dict[str, set[str]] = {}
+        self.declarations: dict[tuple[str, str], dict[str, str]] = {}
+        self.folders: set[str] = set()
+        for element_id, element in self.elements.items():
+            if not isinstance(element, dict):
+                continue
+            kind, language, path = element.get("kind"), element.get("language"), element.get("path")
+            source = normpath(path) if isinstance(path, str) and path else None
+            if source and language != "csharp":
+                folder = dirname(source)
+                while folder and folder not in self.folders:
+                    self.folders.add(folder)
+                    folder = dirname(folder)
+            if kind == "package":
+                if source is not None:
+                    self.by_path.setdefault(source, set()).add(element_id)
+                else:
+                    stem = re.sub(f"{WEB_ID_SUFFIX}$", "", element_id)
+                    self.pathless.setdefault(stem, set()).add(element_id)
+                    self.pathless.setdefault(element_id, set()).add(element_id)
+            elif kind in CLASSIFIER_KINDS and language in MODULE_LANGUAGES and source:
+                self.declarations.setdefault((language, source), {})[element_id] = kind
+        self.classifier_parents = self.parents()
+
+    def directories(self, language: str, source: str) -> set[str]:
+        folder = dirname(source)
+        if not folder:
+            if language in WEB_LANGUAGES and (language == "vue" or web_index(source)):
+                return {"."} & (self.by_path.get(".", set()) | self.pathless.get(".", set()))
+            if language == "python" and source == "__init__.py":
+                return {"__init__"} & (self.by_path.get(".", set()) | self.pathless.get("__init__", set()))
+            return set()
+        directories = self.by_path.get(folder, set()) | self.pathless.get(folder.replace("/", "."), set())
+        if language == "python":
+            directories.update(self.by_path.get(f"{folder}.py", ()))
+            directories.update(self.by_path.get(f"{folder}/__init__.py", ()))
+            if folder == "__init__" and "__init__" in self.by_path.get(".", ()):
+                directories.add("__init__")
+        return directories
+
+    def python_package_location(self, source: str) -> str:
+        if source in self.folders:
+            return source
+        if basename(source) == "__init__.py":
+            return dirname(source) or "."
+        stem, extension = splitext(source)
+        return stem if extension.lower() == ".py" else source
+
+    def package_location(self, language, source: str) -> str:
+        source = normpath(source)
+        if language == "python":
+            return self.python_package_location(source)
+        return source
+
+    def package_parent(self, element_id: str, element: dict, source: str):
+        language = element_language(element) or "python"
+        location = self.package_location(language, source)
+        if not dirname(location):
+            return None
+        directories = self.directories(language, location) - {element_id}
+        return next(iter(directories)) if len(directories) == 1 else UNKNOWN_PARENT
+
+    def package_name(self, element: dict) -> str | None:
+        source = element.get("path")
+        if element_language(element) != "python" or not isinstance(source, str) or not source:
+            return None
+        location = self.package_location("python", source)
+        return "__init__" if location == "." else basename(location)
+
+    def source_modules(self, language: str, source: str) -> set[str]:
+        recorded = self.by_path.get(source, set())
+        if recorded or language != "python":
+            return recorded
+        module_id = python_package_id(self.python_package_location(source))
+        package = self.elements.get(module_id)
+        if not isinstance(package, dict) or package.get("kind") != "package" or element_language(package) not in (None, "python"):
+            return set()
+        if "path" not in package:
+            return {module_id}
+        path = package["path"]
+        if isinstance(path, str) and path and python_package_id(self.package_location("python", path)) == module_id:
+            return {module_id}
+        return set()
+
+    def pathless_modules(self, language: str, source: str, directories: set[str]) -> set[str]:
+        if language == "python" and basename(source) == "__init__.py":
+            return set()
+        stem, extension = splitext(source)
+        bases = {stem.replace("/", ".")}
+        bases.update(package_prefix(package_id, language) + basename(stem) for package_id in directories)
+        if language in WEB_LANGUAGES:
+            bases.update(base + extension for base in tuple(bases))
+        modules = set().union(*(self.pathless.get(base, ()) for base in bases))
+        if stem in self.folders and language in WEB_LANGUAGES and not self.by_path.get(stem):
+            possible_directories = self.pathless.get(stem.replace("/", "."), set())
+            if len(possible_directories) == 1:
+                modules.difference_update(possible_directories)
+        return {module for module in modules if self.elements[module].get("language") in (None, language)}
+
+    def declaration_matches(self, element_id: str, package_id: str, language: str) -> bool:
+        element = self.elements[element_id]
+        name = element.get("name")
+        if element.get("parent") != package_id or not isinstance(name, str) or not name:
+            return False
+        if element["kind"] == "utility":
+            if name != self.elements[package_id].get("name"):
+                return False
+            expected_id = f"{package_id}:utility"
+        else:
+            expected_id = package_prefix(package_id, language) + name
+        return element_id == expected_id or (
+            language in WEB_LANGUAGES and web_id_matches(element_id, package_id, element, expected_id)
+        )
+
+    def qualified_modules(
+        self, language: str, declarations: dict[str, str], directories: set[str],
+        candidates: set[str], directory_aliases: set[str],
+    ) -> set[str]:
+        modules = set()
+        directory_declared = False
+        module_declared = False
+        for element_id, kind in declarations.items():
+            module = module_id_from_key(element_id, kind, language, candidates)
+            if module is None and not directory_declared:
+                directory_declared = any(
+                    self.declaration_matches(element_id, directory, language) for directory in directories
+                )
+            elif module is not None and element_id not in directory_aliases:
+                modules.add(module)
+                module_declared = module_declared or self.declaration_matches(element_id, module, language)
+        return set() if directory_declared and not module_declared else modules
+
+    def parents(self) -> dict[str, str]:
+        source_candidates = {}
+        possible_sources = {}
+        for language, source in self.declarations:
+            directories = self.directories(language, source)
+            from_source = self.source_modules(language, source)
+            candidates = self.pathless_modules(language, source, directories) if not from_source else set()
+            source_candidates[language, source] = directories, from_source, candidates
+            for candidate in candidates:
+                possible_sources.setdefault(candidate, set()).add(source)
+
+        evidence = {}
+        confirmed_sources = {}
+        for (language, source), declarations in self.declarations.items():
+            directories, from_source, candidates = source_candidates[language, source]
+            modules = from_source
+            directory_aliases = set()
+            if candidates:
+                directory_aliases = {
+                    element_id for element_id, kind in declarations.items()
+                    if matches_directory_alias(element_id, kind, language, source, directories)
+                }
+                directory_index = directories and language in WEB_LANGUAGES and web_index(source)
+                if len(candidates) == 1 and not directory_aliases and not directory_index:
+                    candidate, = candidates
+                    if possible_sources[candidate] == {source}:
+                        modules = candidates
+                if not modules:
+                    modules = self.qualified_modules(language, declarations, directories, candidates, directory_aliases)
+            evidence[language, source] = directories, modules, directory_aliases, bool(from_source)
+            if len(modules) == 1:
+                package_id = next(iter(modules))
+                confirmed_sources.setdefault(package_id, set()).add(source)
+
+        parents = {}
+        for (language, source), declarations in self.declarations.items():
+            directories, modules, directory_aliases, source_known = evidence[language, source]
+            if modules and not source_known:
+                unclaimed = {package_id for package_id in modules if not (confirmed_sources.get(package_id, set()) - {source})}
+                if not unclaimed:
+                    continue
+                modules = unclaimed
+            candidates = modules or directories
+            if len(candidates) == 1:
+                parent = next(iter(candidates))
+                for element_id in declarations:
+                    if modules or element_id not in directory_aliases:
+                        parents[element_id] = parent
+        return parents
+
+
+def enclosing_package(problems: Problems, element_id: str, element: dict):
+    language, kind = element_language(element), element["kind"]
+    if language == "csharp" or element_id in problems.namespaces:
+        candidates = list(prefixes(element_id))
+        for candidate in candidates:
+            if candidate in problems.namespaces:
+                return candidate
+        if "." not in element_id or element_id == element.get("name"):
+            return None
+        for candidate in candidates:
+            if kind_of(problems, candidate) in CLASSIFIER_KINDS:
+                outer = problems.elements[candidate]
+                if outer.get("language") == "csharp" and "parent" in outer and outer["parent"] is None:
+                    return None
+        return UNKNOWN_PARENT
+
+    if kind != "package":
+        return problems.sources.classifier_parents.get(element_id, UNKNOWN_PARENT)
+
+    source = element.get("path")
+    if not isinstance(source, str) or not source:
+        prefix = element_id.rpartition(".")[0]
+        name = element.get("name")
+        if isinstance(name, str) and name and is_package(problems, prefix) and element_id == f"{prefix}.{name}":
+            return prefix
+        return UNKNOWN_PARENT
+    return problems.sources.package_parent(element_id, element, source)
+
+
+def package_prefix(parent: str | None, language) -> str:
+    return f"{parent}." if parent is not None and (parent != "." or language not in WEB_LANGUAGES) else ""
+
+
+def web_id_matches(element_id: str, parent: str | None, element: dict, expected_id: str) -> bool:
+    kind, name, language = element["kind"], element["name"], element_language(element)
+    source = element.get("path")
+    if not isinstance(source, str):
+        if kind != "package":
+            return False
+        unsuffixed_id = re.sub(f"{WEB_ID_SUFFIX}$", "", element_id)
+        extension = splitext(unsuffixed_id)[1]
+        extension_language = SOURCE_LANGUAGES.get(extension.lower())
+        if extension_language not in WEB_LANGUAGES or language not in (None, extension_language):
+            extension = ""
+        return web_collision_id_matches(element_id, expected_id, extension)
+
+    source = normpath(source)
+    extension = splitext(source)[1] if kind == "package" or language == "vue" else ""
+    if web_collision_id_matches(element_id, expected_id, extension):
+        return True
+    if not web_index(source):
+        return False
+    index_id = re.escape(package_prefix(parent, language) + basename(source))
+    tail = ":utility" if kind == "utility" else f".{name}"
+    return re.fullmatch(f"{index_id}(?:{WEB_ID_SUFFIX})?{re.escape(tail)}(?:{WEB_ID_SUFFIX})?", element_id) is not None
+
+
+def check_qualified_id(problems: Problems, path: str, element_id: str, element: dict, parent, known_enclosure: bool) -> None:
+    language, kind, name = element_language(element), element["kind"], element["name"]
+    source = element.get("path")
+    root_package = kind == "package" and parent is None
+    if (
+        root_package and element_id == "." and language in (None, *WEB_LANGUAGES)
+        and (source is None or isinstance(source, str) and normpath(source) == ".")
+    ):
         return
-    outer_id, package_id = enclosing_ids(problems, element_id, element)
-    if package_id is not None:
-        check_enclosure(problems, path, element_id, element, package_id, outer_id)
+    source_name = problems.sources.package_name(element) if kind == "package" else None
+    if source_name is not None and source_name != name:
+        problems.add(f"{path}.name", "the package name must match its source", f"Set it to {quoted(source_name)}.")
+    module_utility = kind == "utility" and language in MODULE_LANGUAGES
+    prefix = package_prefix(parent, language)
+    expected_id = f"{parent}:utility" if module_utility else prefix + (source_name or name)
+    if module_utility and is_package(problems, parent):
+        module_name = problems.elements[parent].get("name")
+        if isinstance(module_name, str) and module_name and name != module_name:
+            problems.add(f"{path}.name", "a module utility must use its module's name", f"Set it to {quoted(module_name)}.")
+    pathless_package = kind == "package" and language is None and "path" not in element and element_id not in problems.namespaces
+    if element_id == expected_id or (
+        (language in WEB_LANGUAGES or pathless_package)
+        and ("path" in element or expected_id in problems.elements)
+        and web_id_matches(element_id, parent, element, expected_id)
+    ):
         return
-    if outer_id is not None:
-        outer = problems.elements[outer_id]
-        outer_parent = outer.get("parent")
-        global_outer = outer_parent is None and language == "csharp" and "parent" in outer
-        packaged_outer = is_package(problems, outer_parent) and outer_id.startswith(f"{outer_parent}.")
-        if global_outer or packaged_outer:
-            check_enclosure(problems, path, element_id, element, outer_parent, outer_id)
-            return
-    if is_package_element and parent is None:
-        return
-    expected_id = f"{parent}.{name}" if parent is not None else name
-    if element_id != expected_id:
-        problem = "the child package id must be qualified by its parent" if is_package_element else "the classifier id must be its qualified name"
+    if known_enclosure and not root_package and source_name is None and not module_utility and element_id.startswith(prefix):
+        expected_name = element_id.removeprefix(prefix)
+        problems.add(f"{path}.name", "the name must be relative to its enclosing package", f"Set it to {quoted(expected_name)}.")
+    else:
+        problem = "a module utility id must be its module id followed by :utility" if module_utility else "the element id must be its qualified name"
         problems.add(path, problem, f"Rename the key to {quoted(expected_id)} and update its references.")
 
 
@@ -298,19 +599,12 @@ def check_element(problems: Problems, element_id: str, element) -> None:
     problems.require_choice(f"{path}.kind", kind, ELEMENT_KINDS)
     name = element.get("name")
     valid_name = problems.require_string(f"{path}.name", name)
-    check_parent(problems, element_id, path, element)
-    parent = element.get("parent")
-    package_parent = is_package(problems, parent)
+    expected = enclosing_package(problems, element_id, element) if kind in ELEMENT_KINDS else UNKNOWN_PARENT
+    valid_parent = check_parent(problems, element_id, f"{path}.parent", element, expected)
+    if valid_name and kind in ELEMENT_KINDS and (valid_parent or expected is not UNKNOWN_PARENT):
+        parent = element.get("parent") if expected is UNKNOWN_PARENT else expected
+        check_qualified_id(problems, path, element_id, element, parent, expected is not UNKNOWN_PARENT)
     classifier = kind in CLASSIFIER_KINDS
-    if kind == "utility" and element.get("language") in MODULE_LANGUAGES and package_parent:
-        expected_id = f"{parent}:utility"
-        if element_id != expected_id:
-            problems.add(path, "a module utility id must be its module id followed by :utility", f"Rename the key to {quoted(expected_id)} and update its references.")
-        module_name = problems.elements[parent].get("name")
-        if valid_name and isinstance(module_name, str) and module_name and name != module_name:
-            problems.add(f"{path}.name", "a module utility must use its module's name", f"Set it to {quoted(module_name)}.")
-    elif valid_name and kind in ELEMENT_KINDS and (package_parent or ("parent" in element and parent is None)):
-        check_qualified_id(problems, path, element_id, element)
     for key in ("language", "path"):
         if key in element or classifier:
             if key not in element:
@@ -318,7 +612,7 @@ def check_element(problems: Problems, element_id: str, element) -> None:
             elif key == "language":
                 problems.require_choice(f"{path}.language", element["language"], LANGUAGES)
             else:
-                check_source_path(problems, f"{path}.path", element["path"])
+                check_source_path(problems, f"{path}.path", element["path"], directory_allowed=kind == "package")
     if "line" in element:
         problems.require_line(f"{path}.line", element["line"])
     if "stereotypes" in element:
@@ -347,12 +641,12 @@ def check_relationship(problems: Problems, path: str, relationship, fix_ends: st
     problems.unknown_keys(path, relationship, LINK_KEYS if is_link else RELATIONSHIP_KEYS)
     kind = relationship.get("kind")
     valid_kind = problems.require_choice(f"{path}.kind", kind, RELATIONSHIP_KINDS)
-    source_kind = kind_of(problems, relationship.get("from"))
-    target_kind = kind_of(problems, relationship.get("to"))
+    source, target = relationship.get("from"), relationship.get("to")
+    target_kind = kind_of(problems, target)
     source_kinds, target_kinds = ELEMENT_KINDS, ELEMENT_KINDS
     if valid_kind and not is_link:
-        source_kinds, target_kinds = fact_endpoint_kinds(kind, source_kind)
-        if kind == "generalization" and target_kind in GENERALIZATION_BASE_KINDS:
+        source_kinds, target_kinds = fact_endpoint_kinds(problems, kind, source)
+        if kind == "generalization" and target_kind in GENERALIZATION_BASE_KINDS and target_kind != "class":
             source_kinds = [candidate for candidate in source_kinds if target_kind in GENERALIZATION_BASE_KINDS[candidate]]
     for end, kinds in (("from", source_kinds), ("to", target_kinds)):
         endpoint = f"{path}.{end}"
@@ -366,7 +660,6 @@ def check_relationship(problems: Problems, path: str, relationship, fix_ends: st
         if "multiplicity" in relationship:
             problems.require_choice(f"{path}.multiplicity", relationship["multiplicity"], MULTIPLICITIES)
         if "path" in relationship:
-            source = relationship.get("from")
             owner = problems.elements.get(source) if isinstance(source, str) else None
             owner_source = owner.get("path") if isinstance(owner, dict) else None
             check_source_override(problems, f"{path}.path", relationship["path"], owner_source)
@@ -374,12 +667,16 @@ def check_relationship(problems: Problems, path: str, relationship, fix_ends: st
             problems.require_line(f"{path}.line", relationship["line"])
 
 
-def fact_endpoint_kinds(kind: str, source_kind: str) -> tuple[list[str], list[str]]:
+def fact_endpoint_kinds(problems: Problems, kind: str, source) -> tuple[list[str], list[str]]:
+    owner = problems.elements.get(source) if isinstance(source, str) else None
+    web_source = isinstance(owner, dict) and owner.get("language") in WEB_LANGUAGES
     if kind == "generalization":
         source_kinds = list(GENERALIZATION_BASE_KINDS)
-        return source_kinds, GENERALIZATION_BASE_KINDS.get(source_kind, source_kinds)
+        source_kind = kind_of(problems, source)
+        target_kinds = GENERALIZATION_BASE_KINDS.get(source_kind, source_kinds)
+        return source_kinds, [*target_kinds, "class"] if web_source and source_kind == "interface" else target_kinds
     if kind == "realization":
-        return ["class"], ["interface"]
+        return ["class", "struct", "record"], ["interface", "class"] if web_source else ["interface"]
     if kind == "dependency":
         return ELEMENT_KINDS, ELEMENT_KINDS
     return CLASSIFIER_KINDS, CLASSIFIER_KINDS
@@ -388,7 +685,7 @@ def fact_endpoint_kinds(kind: str, source_kind: str) -> tuple[list[str], list[st
 def check_fact_endpoint_kinds(problems: Problems, path: str, kind: str, source, target) -> None:
     source_kind = kind_of(problems, source)
     target_kind = kind_of(problems, target)
-    source_kinds, target_kinds = fact_endpoint_kinds(kind, source_kind)
+    source_kinds, target_kinds = fact_endpoint_kinds(problems, kind, source)
     for end, element_id, actual, allowed in (
         ("from", source, source_kind, source_kinds),
         ("to", target, target_kind, target_kinds),
@@ -398,6 +695,7 @@ def check_fact_endpoint_kinds(problems: Problems, path: str, kind: str, source, 
                 f"{path}.{end}",
                 f"{kind} requires an element of kind {one_of(allowed)}, but {quoted(element_id)} has kind {quoted(actual)}",
                 "Use an element id of an allowed kind or remove the relationship.",
+                problems.closest(element_id, ids_of_kinds(problems, allowed)),
             )
 
 
@@ -451,6 +749,8 @@ def check_facts(problems: Problems, facts) -> None:
     if not problems.require_dict("facts.elements", elements):
         elements = {}
     problems.elements = elements
+    problems.namespaces = namespace_ids(problems)
+    problems.sources = SourcePackages(elements)
     for element_id, element in elements.items():
         check_element(problems, element_id, element)
     check_parent_cycles(problems)
@@ -501,7 +801,8 @@ def check_components(problems: Problems, components) -> None:
                 continue
             if not is_package(problems, package_id):
                 kind = kind_of(problems, package_id)
-                problems.add(package_path, f"{quoted(package_id)} is a {kind}, not a package", "List packages only.")
+                suggestion = problems.closest(package_id, ids_of_kinds(problems, ["package"]))
+                problems.add(package_path, f"{quoted(package_id)} is a {kind}, not a package", "List packages only.", suggestion)
                 continue
             owner = first_owner.setdefault(package_id, index)
             if owner != index:
@@ -559,7 +860,8 @@ def check_layout(problems: Problems, layout) -> None:
         if package_id not in problems.elements:
             problems.missing_id(path, package_id, "Fix the key or remove the entry.", ids_of_kinds(problems, ["package"]))
         elif not is_package(problems, package_id):
-            problems.add(path, f"{quoted(package_id)} is not a package", "Hint layout for packages only.")
+            suggestion = problems.closest(package_id, ids_of_kinds(problems, ["package"]))
+            problems.add(path, f"{quoted(package_id)} is not a package", "Hint layout for packages only.", suggestion)
         if problems.require_dict(path, hint):
             problems.unknown_keys(path, hint, PACKAGE_LAYOUT_KEYS)
             if "direction" in hint:

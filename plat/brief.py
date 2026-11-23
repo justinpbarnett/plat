@@ -153,11 +153,17 @@ def batch(model: dict, config: dict, limit: int | None, everything: bool) -> tup
 
     changed_packages = [element_id for element_id, element in elements.items() if element["kind"] == "package" and needs_work(element_id)]
     changed_classifiers = [element_id for element_id, element in elements.items() if element["kind"] != "package" and element_id not in hidden and needs_work(element_id)]
-    if not changed_packages and not changed_classifiers and not gone:
-        return "Nothing changed since the last overlay pass.\n", []
-
     chosen = changed_classifiers[:size]
     remaining = len(changed_classifiers) - len(chosen)
+    remaining_line = (
+        f"{remaining} elements remain to be briefed." if everything
+        else f"{remaining} changed elements remain after this batch."
+    )
+    footer = f"{remaining_line}\n\n{REPLY_LINE}"
+    if not changed_packages and not changed_classifiers and not gone:
+        status = "No elements to brief." if everything else "Nothing changed since the last overlay pass."
+        return f"{status}\n\n{footer}\n", []
+
     outgoing: dict = {}
     for relationship in facts.get("relationships", []):
         outgoing.setdefault(relationship["from"], []).append(relationship)
@@ -180,7 +186,7 @@ def batch(model: dict, config: dict, limit: int | None, everything: bool) -> tup
     else:
         work.append("No classifiers in this batch.")
     sections.append("\n\n".join(work))
-    sections.append(f"{remaining} changed elements remain after this batch.\n\n{REPLY_LINE}")
+    sections.append(footer)
     covered = changed_packages + chosen
     text = "\n\n".join(sections) + "\n"
     return text.encode("utf-8", errors="backslashreplace").decode("utf-8"), covered
