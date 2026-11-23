@@ -6,7 +6,8 @@
     const MEMBER_LIMIT = 8;
     const LAYER_LIMIT = 10;
     const ITEM_GAP = 20;
-    const TRACK_STEP = 12;
+    const TRACK_STEP = 3;
+    const BOUNDARY_STEP = 2;
     const PORT_STEP = 3;
     const KINDS = new Set([
         "generalization", "realization", "composition", "aggregation", "association", "dependency"
@@ -183,7 +184,7 @@
     function buildEdges(model, boxes) {
         const detail = [];
         const overview = [];
-        const packagePairs = new Set();
+        const packagePairs = new Map();
         const records = [
             ...(model.facts?.relationships ?? []),
             ...(model.overlay?.links ?? [])
@@ -199,14 +200,20 @@
             if (!from || !to || !KINDS.has(record.kind)) continue;
             const packageDependency = record.kind === "dependency" &&
                 from.kind === "package" && to.kind === "package";
-            if (!packageDependency || index >= factsLength) detail.push(connect(record, from, to));
+            const explicit = index >= factsLength;
+            if (!packageDependency || explicit) detail.push(connect({...record, explicit}, from, to));
             if (record.kind !== "dependency") continue;
             const source = nearestPackage(from);
             const target = nearestPackage(to);
             if (!source || !target || source === target) continue;
             const key = JSON.stringify([source.id, target.id]);
-            if (!packagePairs.has(key)) {
-                packagePairs.add(key);
+            if (!packagePairs.has(key)) packagePairs.set(key, {source, target, links: []});
+            if (explicit) packagePairs.get(key).links.push(record);
+        }
+        for (const {source, target, links} of packagePairs.values()) {
+            if (links.length) {
+                for (const link of links) overview.push(connect({...link, explicit: true}, source, target));
+            } else {
                 overview.push(connect({kind: "dependency"}, source, target));
             }
         }
@@ -230,30 +237,45 @@
     function assignLayers(items, joins) {
         const outgoing = new Map(items.map(item => [item, new Set()]));
         const incoming = new Map(items.map(item => [item, 0]));
-        const considered = new Map(items.map(item => [item, new Set()]));
+        const candidates = new Map(items.map(item => [item, new Set()]));
+        const deferred = new Map(items.map(item => [item, new Set()]));
         const connected = new Set();
         const ordered = [...joins].sort((a, b) =>
             RANK_PRIORITY.indexOf(a.edge.record.kind) - RANK_PRIORITY.indexOf(b.edge.record.kind));
+        for (const {edge, ports: [first, second]} of ordered) {
+            if (first.box === second.box) continue;
+            const [above, below] = REVERSE_RANK.has(edge.record.kind) ? [second.box, first.box] : [first.box, second.box];
+            candidates.get(above).add(below);
+        }
+        const cyclic = new Map(items.map(item => [item, new Set()]));
+        for (const [from, targets] of candidates) {
+            for (const to of targets) {
+                if (cyclic.get(from).has(to) || !reaches(to, from, candidates)) continue;
+                cyclic.get(from).add(to);
+                cyclic.get(to).add(from);
+            }
+        }
         for (const {edge, ports} of ordered) {
             const [first, second] = ports.map(slot => slot.box);
             if (first === second) continue;
             const [above, below] = REVERSE_RANK.has(edge.record.kind) ? [second, first] : [first, second];
             connected.add(above);
             connected.add(below);
-            const targets = considered.get(above);
-            if (targets.has(below)) continue;
+            if (edge.record.kind === "dependency" && !edge.record.explicit &&
+                (above.children || below.children) && cyclic.get(above).has(below)) {
+                deferred.get(above).add(below);
+                continue;
+            }
+            const targets = outgoing.get(above);
+            if (targets.has(below) || reaches(below, above, outgoing)) continue;
             targets.add(below);
-            if (reaches(below, above, outgoing)) continue;
-            outgoing.get(above).add(below);
             incoming.set(below, incoming.get(below) + 1);
         }
 
         const ranks = new Map();
-        const levels = [];
         const ready = items.filter(item => connected.has(item) && incoming.get(item) === 0);
         for (const item of ready) {
             const rank = ranks.get(item) ?? 0;
-            (levels[rank] ??= []).push(item);
             for (const next of outgoing.get(item)) {
                 ranks.set(next, Math.max(ranks.get(next) ?? 0, rank + 1));
                 const remaining = incoming.get(next) - 1;
@@ -261,6 +283,39 @@
                 if (!remaining) ready.push(next);
             }
         }
+
+        const dependencyCount = [...deferred.values()].reduce((sum, targets) => sum + targets.size, 0);
+        const rankLimit = dependencyCount > items.length ? Math.max(2, ...ranks.values()) : Infinity;
+        const remainingRanks = new Map();
+        const predecessors = new Map(items.map(item => [item, new Set()]));
+        for (let index = ready.length - 1; index >= 0; index--) {
+            const item = ready[index];
+            for (const next of outgoing.get(item)) {
+                remainingRanks.set(item, Math.max(remainingRanks.get(item) ?? 0, (remainingRanks.get(next) ?? 0) + 1));
+                predecessors.get(next).add(item);
+            }
+        }
+
+        function extendRanks(item, rank, values, neighbors) {
+            if ((values.get(item) ?? 0) >= rank) return;
+            values.set(item, rank);
+            for (const next of neighbors.get(item)) extendRanks(next, rank + 1, values, neighbors);
+        }
+
+        for (const [above, targets] of deferred) {
+            for (const below of targets) {
+                const rank = (ranks.get(above) ?? 0) + 1;
+                const remaining = remainingRanks.get(below) ?? 0;
+                if (outgoing.get(above).has(below) || rank + remaining > rankLimit || reaches(below, above, outgoing)) continue;
+                outgoing.get(above).add(below);
+                predecessors.get(below).add(above);
+                extendRanks(below, rank, ranks, outgoing);
+                extendRanks(above, remaining + 1, remainingRanks, predecessors);
+            }
+        }
+
+        const levels = [];
+        for (const item of ready) (levels[ranks.get(item) ?? 0] ??= []).push(item);
         return {levels, isolated: items.filter(item => !connected.has(item))};
     }
 
@@ -333,11 +388,13 @@
         }
     }
 
-    function arrange(container, measure, right) {
+    function arrange(container, measure, right, minimum = {}) {
         const crossSize = box => right ? box.height : box.width;
         const mainSize = box => right ? box.width : box.height;
         const {levels, isolated} = assignLayers(container.children, container.joins);
-        const rows = [...levels.flatMap(level => chunks(level, LAYER_LIMIT)), ...isolatedRows(isolated, right)]
+        const bySize = (a, b) => mainSize(b) - mainSize(a);
+        const rows = [...levels.flatMap(level => chunks(level.length > LAYER_LIMIT ? level.sort(bySize) : level, LAYER_LIMIT)),
+            ...isolatedRows(isolated.sort(bySize), right)]
             .map((row, index) => row.map(box => {
                 const item = {box, row: index, previous: [], next: []};
                 box.item = item;
@@ -394,18 +451,18 @@
         const isRoot = container.id === null;
         const titleWidth = isRoot ? 0 : Math.ceil(measure(container.name, "meta") * 1.18) + 26;
         container.tabWidth = Math.max(96, titleWidth);
-        const minimumWidth = isRoot ? 1 : Math.max(176, Math.min(360, titleWidth + 32));
-        const minimumHeight = isRoot ? 1 : 98;
+        const minimumWidth = isRoot ? 1 : Math.max(176, Math.min(360, titleWidth + 32), minimum.width ?? 0);
+        const minimumHeight = isRoot ? 1 : Math.max(98, minimum.height ?? 0);
         const crossStart = !isRoot && right ? 56 : 18;
         const mainStart = !isRoot && !right ? 56 : 18;
-        const boundarySpace = container.branches.length ? 20 + container.branches.length * 7 : 0;
+        const boundarySpace = container.branches.length ? 16 + container.branches.length * BOUNDARY_STEP : 0;
         const breadth = Math.max(
             (right ? minimumHeight : minimumWidth) - crossStart - 18 - 2 * boundarySpace,
             0, ...rows.map(sizeOfRow)
         );
         const gutterLanes = spread(longConnections, 1);
         const gutterStart = crossStart + boundarySpace + breadth;
-        const gutterSpace = gutterLanes ? 12 + gutterLanes * 9 : 0;
+        const gutterSpace = gutterLanes ? 12 + gutterLanes * TRACK_STEP : 0;
         for (const row of rows) {
             let cross = crossStart + boundarySpace + (breadth - sizeOfRow(row)) / 2;
             for (const item of row) {
@@ -418,7 +475,7 @@
         for (const join of container.joins) {
             let cross = join.departure.cross;
             for (const [index, track] of join.tracks.entries()) {
-                const intermediate = join.gutter ? gutterStart + 9 + join.gutter.lane * 9 : track.dummy?.cross;
+                const intermediate = join.gutter ? gutterStart + 6 + join.gutter.lane * TRACK_STEP : track.dummy?.cross;
                 const next = index < join.tracks.length - 1 ? intermediate : join.arrival.cross;
                 track.start = Math.min(cross, next);
                 track.end = Math.max(cross, next);
@@ -435,8 +492,8 @@
         function placeGap(index) {
             const tracks = gaps[index];
             const lanes = spread(tracks, 6);
-            for (const track of tracks) track.main = main + 24 + track.lane * TRACK_STEP;
-            main += lanes ? 48 + (lanes - 1) * TRACK_STEP : 20;
+            for (const track of tracks) track.main = main + 18 + track.lane * TRACK_STEP;
+            main += lanes ? 36 + (lanes - 1) * TRACK_STEP : 20;
         }
 
         if (rows.length) {
@@ -496,10 +553,17 @@
         const length = right ? container.width : container.height;
         const usedCross = new Set();
         const usedMain = new Set();
+        const farSide = new Set();
         const exterior = [];
 
+        for (const slot of container.ports) {
+            const [cross, main] = coordinates(slot.point);
+            if (Math.abs(cross - breadth) < 0.000001) farSide.add(main);
+        }
         for (const [index, branch] of container.branches.entries()) {
-            const boundary = branch.outer?.point ?? point(breadth, length * (index + 1) / (container.branches.length + 1));
+            const mainPosition = length * (index + 1) / (container.branches.length + 1);
+            const boundary = branch.outer?.point ??
+                point(breadth, crossTrack(mainPosition, 8, length - 8, [farSide]));
             branch.boundary = boundary;
             const [cross, main] = coordinates(boundary);
             const side = cross < 0.000001 ? -1 : (cross > breadth - 0.000001 ? 1 : 0);
@@ -538,14 +602,16 @@
 
         for (const [index, entry] of exterior.entries()) {
             const {branch, boundary, cross, main, side} = entry;
-            const gutter = unused(side < 0 ? crossStart + 8 + index * 7 : breadth - 26 - index * 7,
+            const gutter = unused(side < 0 ? crossStart + 8 + index * BOUNDARY_STEP :
+                breadth - 26 - index * BOUNDARY_STEP,
                 usedCross, 0.00001);
             const track = branch.track.main;
             const points = [branch.inner.point, point(branch.inner.cross, track), point(gutter, track)];
             if (side) points.push(point(gutter, main));
             else {
                 const perimeter = unused(
-                    main < length / 2 ? mainStart + 8 + index * 7 : length - 26 - index * 7, usedMain, 0.125);
+                    main < length / 2 ? mainStart + 8 + index * BOUNDARY_STEP :
+                        length - 26 - index * BOUNDARY_STEP, usedMain, 0.125);
                 points.push(point(gutter, perimeter), point(cross, perimeter));
             }
             points.push(boundary);
@@ -590,6 +656,17 @@
             const directions = overlay.layout?.packages ?? {};
             const direction = (box !== root && Object.hasOwn(directions, box.id) ? directions[box.id]?.direction : null)
                 ?? overlay.layout?.direction;
+            if (box === root) {
+                const width = Math.max(0, ...box.children.map(child => child.width));
+                const height = Math.max(0, ...box.children.map(child => child.height));
+                for (const child of box.children) {
+                    if (!child.children || width < 3000 && height < 5000) continue;
+                    const minimum = {width: Math.ceil(width / 10), height: Math.ceil(height / 24)};
+                    if (child.width < minimum.width || child.height < minimum.height) {
+                        arrange(child, measure, child.plan.right, minimum);
+                    }
+                }
+            }
             arrange(box, measure, direction === "right");
             return box.classCount;
         }

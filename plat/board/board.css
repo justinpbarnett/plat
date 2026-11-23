@@ -92,8 +92,16 @@ body {
   text-transform: var(--tab-tt);
 }
 .overview-title, .collapsed-title { fill: var(--ink); }
+[data-detail="far"] .package-heading text {
+  stroke: var(--pkg);
+  stroke-width: 3px;
+  paint-order: stroke;
+  vector-effect: non-scaling-stroke;
+}
 .package-count, .package-role, .stereotype { fill: var(--muted); font: 10px var(--mem-font); }
 .component-stereotype { fill: var(--muted); font: 10px var(--mem-font); }
+.component-glyph-background { fill: var(--pkg); stroke: var(--tab-ink); }
+.component-glyph-foreground { fill: none; stroke: var(--tab-ink); }
 .class-box { fill: var(--box); stroke: var(--box-stroke); stroke-width: var(--box-w); }
 .class-band { fill: var(--head-band); }
 .divider { stroke: var(--box-stroke); }
@@ -118,6 +126,7 @@ body {
   vector-effect: non-scaling-stroke;
 }
 .edge.dependency, .edge.realization { stroke-dasharray: 6 4; }
+.edge.inferred { opacity: 0.45; }
 .edge-label {
   fill: var(--mem-fill);
   stroke: var(--bg);

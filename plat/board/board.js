@@ -103,19 +103,33 @@
         return {x: start.x + 8, y: start.y + (sign < 0 ? -18 : 25), anchor: "start"};
     }
 
-    function indexedEdges(edges, measure) {
+    function edgeLabels(edge, measure, fontScale, strokeWidth) {
+        const labels = [];
+        for (const [label, atEnd] of [[edge.label, false], [edge.multiplicity, true]]) {
+            if (!label) continue;
+            const {x, y, anchor} = edgeLabel(edge, atEnd);
+            const {width, actualBoundingBoxLeft, actualBoundingBoxRight,
+                actualBoundingBoxAscent, actualBoundingBoxDescent} = measure(label, "meta");
+            const origin = anchor === "end" ? x - width * fontScale : x;
+            const stroke = strokeWidth / 2;
+            const rect = {
+                left: origin - actualBoundingBoxLeft * fontScale - stroke,
+                right: origin + actualBoundingBoxRight * fontScale + stroke,
+                top: y - actualBoundingBoxAscent * fontScale - stroke,
+                bottom: y + actualBoundingBoxDescent * fontScale + stroke
+            };
+            labels.push({label, x, y, anchor, rect});
+        }
+        return labels;
+    }
+
+    function indexedEdges(edges, labelsFor = () => []) {
         const entries = [];
         for (const [index, edge] of edges.entries()) {
             for (let step = 1; step < edge.points.length; step++) {
                 entries.push({index, step, rect: segment(edge.points[step - 1], edge.points[step])});
             }
-            for (const [label, atEnd] of [[edge.label, false], [edge.multiplicity, true]]) {
-                if (!label) continue;
-                const {x, y, anchor} = edgeLabel(edge, atEnd);
-                const width = measure(label, "meta");
-                const rect = rectangle(anchor === "end" ? x - width : x, y - 12, width, 15);
-                entries.push({index, rect});
-            }
+            for (const {rect} of labelsFor(edge)) entries.push({index, rect});
         }
         return spatialIndex(entries);
     }
@@ -141,71 +155,106 @@
         }
     }
 
-    function edgeShape(parent, edge, points, overview) {
+    function edgeShape(parent, edge, points, labels, overview, labelScale, labelStroke) {
         const group = svg("g", {"data-from": edge.from, "data-to": edge.to, "data-kind": edge.kind}, parent);
         const path = svg("path", {
             d: "M " + points.map(point => point.x + " " + point.y).join(" L "),
-            class: "edge " + edge.kind
+            class: "edge " + edge.kind + (overview && !edge.explicit ? " inferred" : "")
         }, group);
         const marker = symbols.ends[edge.kind];
         path.setAttribute("marker-" + marker.side, "url(#" + marker.name + (overview ? "-overview" : "") + ")");
-        for (const [label, atEnd] of [[edge.label, false], [edge.multiplicity, true]]) {
-            if (!label || overview) continue;
-            const {x, y, anchor} = edgeLabel(edge, atEnd);
-            text(group, label, x, y, "edge-label", {"text-anchor": anchor});
+        const style = overview ? "font-size:" + 10 * labelScale + "px;stroke-width:" + labelStroke + "px" : "";
+        for (const {label, x, y, anchor} of labels) {
+            text(group, label, x, y, "edge-label", {"text-anchor": anchor, style});
         }
     }
 
-    function packageShape(frames, titles, box, state, scale, overview, measure) {
+    function packageHeading(box, view, parentHeading, measure, collapsed) {
+        const {scale, stretch, overview} = view;
+        const width = box.width * stretch;
+        const height = box.height;
+        const component = box.kind === "component";
+        const fullTitleSize = overview ? Math.max(13, 12 / scale) : 13;
+        const metaSize = overview ? Math.max(10, 10 / scale) : 10;
+        const inset = collapsed ? 1 / scale : overview ? Math.max(8, 3 / scale) : 10;
+        const metaWidth = value => measure(value, "meta") * metaSize / 10;
+        const summary = box.classCount + (box.classCount === 1 ? " class" : " classes");
+        const iconScale = Math.max(1, 0.8 / scale);
+        const iconSpace = component && !collapsed ? 20 * iconScale : 0;
+        const usable = width - 2 * inset - iconSpace;
+        const name = box.name.toUpperCase();
+        const titleSize = collapsed ? Math.min(fullTitleSize, height - 1 / scale,
+            usable * 10 / (measure(name, "meta") * 1.1)) : fullTitleSize;
+        const titleWidth = value => measure(value, "meta") * titleSize / 10 * 1.1;
+        const widthWithSummary = titleWidth(name) + metaWidth(summary) + inset;
+        const compactCount = overview && widthWithSummary > usable &&
+            (height < 2 * inset + titleSize + metaSize + 2 / scale || metaWidth(summary) > usable);
+        const count = compactCount ? String(box.classCount) : summary;
+        const countWidth = metaWidth(count);
+        const inline = overview && !collapsed && titleWidth(name) + countWidth + inset <= usable;
+        const showCount = overview && !collapsed && countWidth <= usable;
+        const displayName = collapsed ? name : layout.shorten(name, usable - (inline ? countWidth + inset : 0), titleWidth);
+        const nameWidth = titleWidth(displayName);
+        const contentWidth = inline ? nameWidth + countWidth + inset : Math.max(nameWidth, showCount ? countWidth : 0);
+        const x = box.x * stretch + inset;
+        const topInset = collapsed ? Math.min(inset, (height - titleSize) / 2) : inset;
+        let top = box.y + topInset;
+        if (component && !collapsed) top += metaSize + 3;
+        for (let ancestor = parentHeading; ancestor; ancestor = ancestor.parentHeading) {
+            if (x < ancestor.right && x + contentWidth > ancestor.left) {
+                top = Math.max(top, ancestor.bottom + 3 / scale);
+            }
+        }
+        const nameY = top - box.y + titleSize / 2;
+        const countY = inline ? nameY : nameY + (titleSize + metaSize) / 2 + inset / 2;
+        const bottom = box.y + (showCount ? countY + metaSize / 2 : nameY + titleSize / 2);
+        const fits = displayName && (collapsed ? titleSize * scale >= 8.5 : showCount) &&
+            (bottom - box.y - height) * scale + (collapsed ? 0.5 : 1) <= 0.001;
+        const role = overview && !collapsed && box.role && bottom + metaSize + inset <= box.y + height ?
+            layout.shorten(box.role, usable, metaWidth) : "";
+        return {titleSize, metaSize, name: displayName, nameWidth, nameY, count, countY, showCount, role, inset,
+            summary, iconScale, parentHeading,
+            countX: inline ? inset + nameWidth + inset : inset, fits,
+            left: x, right: x + (role ? Math.max(contentWidth, metaWidth(role)) : contentWidth),
+            bottom: bottom + (role ? metaSize + inset : 0), roleY: bottom - box.y + metaSize / 2 + inset};
+    }
+
+    function packageShape(frames, titles, box, state, view, heading) {
         const {width, height} = box;
         const collapsed = state === "collapsed";
         const component = box.kind === "component";
         const tabHeight = layout.tabHeight;
-        let titleSize = overview ?
-            Math.max(11, Math.min(16 / scale, Math.max(12 / scale, Math.min(width * 0.07, 38)))) :
-            Math.max(11, Math.min(20, 9 / scale));
-        if (collapsed) titleSize = Math.min(titleSize, width * 0.22, height * 0.5);
-        const metaSize = Math.max(10, Math.min(11 / scale, titleSize * 0.85));
-        const label = box.name.toUpperCase();
-        const titleWidth = value => measure(value, "meta") * titleSize / 10 * 1.11;
-        const count = box.classCount + (box.classCount === 1 ? " class" : " classes");
-        const countWidth = measure(count, "meta") * metaSize / 10;
-        const indent = 10;
-        const inlineCount = overview && !collapsed && width > indent + titleWidth(label) + countWidth + 30;
-        const nameWidth = width - indent - 10 - (inlineCount ? countWidth + 14 : 0);
-        const displayName = layout.shorten(label, nameWidth, titleWidth);
-        const titleY = component ? titleSize * 0.9 + 6 : 7;
-        const summaryY = inlineCount ? titleY : titleY + titleSize + 3;
-        const fullTabWidth = Math.min(width, Math.max(
-            box.tabWidth, indent + titleWidth(displayName) + 12 + (inlineCount ? countWidth + 14 : 0)
-        ));
         const frame = group(frames, box);
         if (collapsed || component) {
             svg("rect", {width, height, class: collapsed ? "collapsed-body" : "component-body"}, frame);
         } else {
+            const tabWidth = Math.min(width, Math.max(box.tabWidth, (heading.nameWidth + 2 * heading.inset) / view.stretch));
             svg("rect", {y: tabHeight, width, height: height - tabHeight, class: "package-body"}, frame);
-            svg("path", {d: symbols.packageTab(fullTabWidth, tabHeight), class: "package-tab"}, frame);
+            svg("path", {d: symbols.packageTab(tabWidth, tabHeight), class: "package-tab"}, frame);
         }
-        const heading = group(titles, box);
-        heading.classList.add("package-heading");
-        titleOf(heading, box.name + (box.role ? "\n" + box.role : ""));
-        const hanging = {"dominant-baseline": "hanging"};
+        const titleGroup = group(titles, {...box, x: box.x * view.stretch});
+        titleGroup.classList.add("package-heading");
+        titleOf(titleGroup, [box.name, heading.summary, box.role].filter(Boolean).join("\n"));
+        const central = {"dominant-baseline": "central"};
+        const meta = {style: "font-size:" + heading.metaSize + "px", ...central};
         if (component && !collapsed) {
-            text(heading, "«component»", indent, 6, "component-stereotype",
-                {style: "font-size:" + metaSize + "px", ...hanging});
+            const {iconScale, inset} = heading;
+            const icon = svg("svg", {x: width * view.stretch - inset - 16 * iconScale,
+                y: inset, width: 16 * iconScale, height: 20 * iconScale,
+                viewBox: symbols.component.viewBox}, titleGroup);
+            svg("path", {d: symbols.component.background, class: "component-glyph-background"}, icon);
+            svg("path", {d: symbols.component.foreground, class: "component-glyph-foreground"}, icon);
+            text(titleGroup, "«component»", heading.inset, heading.inset + heading.metaSize / 2,
+                "component-stereotype", meta);
         }
-        const nameClass = "package-title" + (collapsed ? " collapsed-title" : overview ? " overview-title" : "");
-        text(heading, displayName, indent, titleY, nameClass,
-            {style: "font-size:" + titleSize + "px", ...hanging});
-        if (!overview || collapsed) return;
-        const countX = inlineCount ? indent + titleWidth(displayName) + 14 : indent;
-        const meta = {style: "font-size:" + metaSize + "px", ...hanging};
-        text(heading, count, countX, summaryY, "package-count", meta);
-        if (box.role) {
-            const role = layout.shorten(box.role, width - indent - 10,
-                value => measure(value, "meta") * metaSize / 10);
-            text(heading, role, indent, Math.max(summaryY + metaSize, titleY + titleSize) + 3, "package-role", meta);
+        const nameClass = "package-title" + (collapsed ? " collapsed-title" : view.overview ? " overview-title" : "");
+        if (!collapsed || heading.fits) {
+            text(titleGroup, heading.name, heading.inset, heading.nameY, nameClass,
+                {style: "font-size:" + heading.titleSize + "px", ...central});
         }
+        if (heading.showCount) text(titleGroup, heading.count, heading.countX, heading.countY, "package-count",
+            {...meta, "aria-label": heading.summary});
+        if (heading.role) text(titleGroup, heading.role, heading.inset, heading.roleY, "package-role", meta);
     }
 
     function classifierShape(parent, box, close, scale, measure) {
@@ -273,14 +322,15 @@
             member: "11px " + mono, abstractMember: "italic 11px " + mono, meta: "10px " + mono
         };
         const widthCache = new Map();
-        const measure = (value, style) => {
+        const metrics = (value, style) => {
             const key = style + "\n" + value;
             if (!widthCache.has(key)) {
                 context.font = fonts[style];
-                widthCache.set(key, context.measureText(value).width);
+                widthCache.set(key, context.measureText(value));
             }
             return widthCache.get(key);
         };
+        const measure = (value, style) => metrics(value, style).width;
         const diagram = layout(model, measure, config);
         if (!diagram.boxes.length) {
             emptyBoard("No elements to draw.");
@@ -292,43 +342,72 @@
         const boxIndex = spatialIndex(diagram.boxes.map((box, index) => ({
             box, index, rect: rectangle(box.x, box.y, box.width, box.height)
         })));
-        const detailIndex = indexedEdges(diagram.edges, measure);
-        const overviewIndex = indexedEdges(diagram.packageEdges, measure);
+        const detailIndex = indexedEdges(diagram.edges, edge => edgeLabels(edge, metrics, 1, 3));
+        const overviewIndex = indexedEdges(diagram.packageEdges);
+        const overviewLabels = diagram.packageEdges.flatMap((edge, index) =>
+            edge.label || edge.multiplicity ? [index] : []);
         const defs = svg("defs", {}, board);
         installMarkers(defs, "", 1);
         const overviewDefs = svg("defs", {}, board);
         const world = svg("g", {id: "world"}, board);
         const camera = {x: 0, y: 0, scale: 1};
         let fitScale = 1;
+        let fitStretch = 1;
         let isFitted = true;
         let frame = 0;
         let overviewScale = 0;
+        let rendered;
         let viewport = {width: board.clientWidth, height: board.clientHeight};
+
+        function viewAt(scale) {
+            const overviewLimit = Math.max(0.43, fitScale * 1.12);
+            const overview = scale < overviewLimit;
+            const progress = Math.log(Math.max(scale, fitScale) / fitScale) / Math.log(overviewLimit / fitScale);
+            const stretch = fitStretch ** Math.max(0, 1 - progress);
+            const view = {scale, stretch, overview, horizontal: scale * stretch};
+            const visibility = new Map();
+            const headings = new Map();
+            function state(box) {
+                if (visibility.has(box.id)) return visibility.get(box.id);
+                const parent = boxes.get(box.parent);
+                let value = "visible";
+                if (parent && state(parent) !== "visible") value = "hidden";
+                else if (containers(box)) {
+                    const ancestor = overview ? headings.get(parent?.id) : null;
+                    let heading = packageHeading(box, view, ancestor, measure, false);
+                    const small = box.width * view.horizontal < 58 || box.height * scale < 28;
+                    if (overview ? !heading.fits : small) {
+                        heading = packageHeading(box, view, ancestor, measure, true);
+                        value = heading.fits || !parent ? "collapsed" : "hidden";
+                    } else if (small) value = "collapsed";
+                    if (value !== "hidden") headings.set(box.id, heading);
+                } else if (overview) value = "hidden";
+                visibility.set(box.id, value);
+                return value;
+            }
+            return {...view, state, headings};
+        }
 
         function draw() {
             frame = 0;
             const started = performance.now();
             const {scale, x, y} = camera;
             const {width, height} = viewport;
-            const area = rectangle(-x / scale, -y / scale, width / scale, height / scale);
-            const overview = scale < Math.max(0.43, fitScale * 1.12);
+            const view = viewAt(scale);
+            rendered = {...view, x, y};
+            const {overview, stretch, horizontal, state, headings} = view;
+            const area = rectangle(-x / horizontal, -y / scale, width / horizontal, height / scale);
+            const projectedArea = rectangle(-x / scale, -y / scale, width / scale, height / scale);
+            const labelScale = overview ? 1.1 / scale : 1;
+            const labelStroke = overview ? 3 / scale : 3;
             const close = scale >= Math.max(0.96, fitScale * 1.65);
-            const detail = overview ? "far" : close ? "close" : "middle";
-            const visibility = new Map();
-            function state(box) {
-                if (visibility.has(box.id)) return visibility.get(box.id);
-                const parent = boxes.get(box.parent);
-                let value = "visible";
-                if (parent && state(parent) !== "visible") value = "hidden";
-                else if (containers(box) && (box.width * scale < 58 || box.height * scale < 28)) value = "collapsed";
-                else if (overview && !containers(box)) value = "hidden";
-                visibility.set(box.id, value);
-                return value;
-            }
 
-            function visibleEndpoint(id) {
+            function visibleEndpoint(id, summarize) {
                 for (let box = boxes.get(id); box; box = boxes.get(box.parent)) {
-                    if (state(box) !== "hidden") return box.id;
+                    const visibility = state(box);
+                    if (visibility === "hidden") continue;
+                    if (summarize && box.parent && visibility === "collapsed" && !headings.get(box.id).showCount) continue;
+                    return box.id;
                 }
                 return null;
             }
@@ -339,26 +418,38 @@
                 overviewDefs.replaceChildren();
                 installMarkers(overviewDefs, "-overview", markerScale);
             }
-            board.dataset.detail = detail;
+            board.dataset.detail = overview ? "far" : close ? "close" : "middle";
             world.setAttribute("transform", "translate(" + x + " " + y + ") scale(" + scale + ")");
             const layers = [svg("g"), svg("g"), svg("g"), svg("g")];
+            layers[0].setAttribute("transform", "scale(" + stretch + " 1)");
             let drawn = 0;
             const edges = overview ? diagram.packageEdges : diagram.edges;
             const index = overview ? overviewIndex : detailIndex;
             const markerMargin = 18 * (overview ? markerScale : 1);
             const expanded = rectangle(area.left - markerMargin, area.top - markerMargin,
-                width / scale + 2 * markerMargin, height / scale + 2 * markerMargin);
+                width / horizontal + 2 * markerMargin, height / scale + 2 * markerMargin);
             const candidates = new Map();
             for (const entry of index(expanded)) {
                 if (!candidates.has(entry.index)) candidates.set(entry.index, []);
                 candidates.get(entry.index).push(entry);
             }
+            if (overview) {
+                for (const index of overviewLabels) {
+                    if (!candidates.has(index)) candidates.set(index, []);
+                }
+            }
             const drawnPairs = new Set();
-            for (const [edgeIndex, entries] of [...candidates].sort((a, b) => a[0] - b[0])) {
+            for (const [edgeIndex, entries] of [...candidates].sort((a, b) =>
+                Number(Boolean(edges[b[0]].explicit)) - Number(Boolean(edges[a[0]].explicit)) || a[0] - b[0])) {
                 const edge = edges[edgeIndex];
-                const from = visibleEndpoint(edge.from);
-                const to = visibleEndpoint(edge.to);
+                const summarize = overview && !edge.explicit;
+                let from = visibleEndpoint(edge.from, summarize);
+                let to = visibleEndpoint(edge.to, summarize);
                 if (from === null || to === null) continue;
+                if (overview && edge.explicit && from === to) {
+                    from = edge.from;
+                    to = edge.to;
+                }
                 let first = 0;
                 let last = edge.points.length - 1;
                 if (from !== edge.from || to !== edge.to) {
@@ -367,9 +458,10 @@
                     if (to !== edge.to) last = edge.portals[1].find(portal => portal.id === to)?.index ?? first;
                 }
                 if (first >= last) continue;
-                const visible = entries.some(entry => {
-                    if (entry.step === undefined) return overlaps(area, entry.rect);
-                    if (entry.step <= first || entry.step > last) return false;
+                const key = overview ? JSON.stringify([from, to]) : null;
+                if (overview && !edge.explicit && drawnPairs.has(key)) continue;
+                const pathVisible = entries.some(entry => {
+                    if (entry.step === undefined || entry.step <= first || entry.step > last) return false;
                     if (overlaps(area, entry.rect)) return true;
                     const markerAtStart = symbols.ends[edge.kind].side === "start";
                     if (entry.step !== (markerAtStart ? first + 1 : last)) return false;
@@ -378,20 +470,20 @@
                         markerMargin * 2, markerMargin * 2);
                     return overlaps(area, markerBounds);
                 });
-                if (!visible) continue;
-                if (overview) {
-                    const key = JSON.stringify([from, to]);
-                    if (drawnPairs.has(key)) continue;
-                    drawnPairs.add(key);
-                }
-                edgeShape(layers[1], {...edge, from, to}, edge.points.slice(first, last + 1), overview);
+                if (!pathVisible && !edge.label && !edge.multiplicity) continue;
+                const points = edge.points.slice(first, last + 1).map(({x, y}) => ({x: x * stretch, y}));
+                const labels = edgeLabels({...edge, points}, metrics, labelScale, labelStroke)
+                    .filter(({rect}) => overlaps(projectedArea, rect));
+                if (!pathVisible && !labels.length) continue;
+                if (overview) drawnPairs.add(key);
+                edgeShape(layers[1], {...edge, from, to}, points, labels, overview, labelScale, labelStroke);
                 drawn++;
             }
 
             for (const {box} of boxIndex(area).sort((a, b) => a.index - b.index)) {
                 const status = state(box);
                 if (status === "hidden") continue;
-                if (containers(box)) packageShape(layers[0], layers[3], box, status, scale, overview, measure);
+                if (containers(box)) packageShape(layers[0], layers[3], box, status, view, headings.get(box.id));
                 else classifierShape(layers[2], box, close, scale, measure);
                 drawn++;
             }
@@ -412,7 +504,10 @@
             const margin = 2 * Math.min(28, width / 12, height / 12);
             fitScale = Math.min(1, (width - margin) / bounds.width, (height - margin) / bounds.height);
             camera.scale = Math.max(fitScale, 0.000001);
-            camera.x = (width - bounds.width * camera.scale) / 2 - bounds.x * camera.scale;
+            fitStretch = fitScale < 0.12 ? Math.min(5, 0.35 / camera.scale,
+                (width - margin) / bounds.width / camera.scale) : 1;
+            const horizontal = camera.scale * fitStretch;
+            camera.x = (width - bounds.width * horizontal) / 2 - bounds.x * horizontal;
             camera.y = (height - bounds.height * camera.scale) / 2 - bounds.y * camera.scale;
             isFitted = true;
             scheduleDraw();
@@ -425,11 +520,25 @@
             scheduleDraw();
         }
 
-        function zoomAt(before, after, factor) {
+        function zoomAt(before, after, factor, title) {
             const next = Math.min(5, Math.max(Math.min(0.025, fitScale / 2), camera.scale * factor));
-            const ratio = next / camera.scale;
-            camera.x = after.x - (before.x - camera.x) * ratio;
-            camera.y = after.y - (before.y - camera.y) * ratio;
+            const previous = viewAt(camera.scale);
+            const view = viewAt(next);
+            let x = (before.x - camera.x) / previous.horizontal * view.horizontal;
+            let y = (before.y - camera.y) / previous.scale * next;
+            const box = title && boxes.get(title.parentNode.dataset.element);
+            const oldHeading = box && rendered?.headings.get(box.id);
+            if (oldHeading && view.state(box) !== "hidden") {
+                const heading = view.headings.get(box.id);
+                const offset = (before.x - rendered.x) / rendered.scale - oldHeading.left;
+                const fraction = Math.max(0, Math.min(1, offset / oldHeading.nameWidth));
+                x = (heading.left + fraction * heading.nameWidth) * next;
+                const oldCenter = rendered.y + (box.y + oldHeading.nameY) * rendered.scale;
+                const offsetY = (before.y - oldCenter) / (oldHeading.titleSize * rendered.scale);
+                y = (box.y + heading.nameY + offsetY * heading.titleSize) * next;
+            }
+            camera.x = after.x - x;
+            camera.y = after.y - y;
             camera.scale = next;
             isFitted = false;
             scheduleDraw();
@@ -446,7 +555,8 @@
             const multiplier = [1, 16, viewport.height][event.deltaMode] ?? 1;
             const delta = (event.deltaY || event.deltaX) * multiplier;
             const exponent = Math.max(-0.55, Math.min(0.55, -delta * (event.ctrlKey ? 0.008 : 0.0025)));
-            zoomAt(cursor, cursor, Math.exp(exponent));
+            const title = event.target.closest?.(".package-title");
+            zoomAt(cursor, cursor, Math.exp(exponent), title);
         }, {passive: false});
 
         const pointers = new Map();

@@ -13,12 +13,25 @@
         license: "MIT",
         url: "https://github.com/skanaar/nomnoml"
     };
+    const DRAWIO = {
+        project: "draw.io",
+        file: "src/main/webapp/js/grapheditor/Shapes.js",
+        license: "Apache-2.0",
+        url: "https://github.com/jgraph/drawio"
+    };
     const SOURCES = {
         open: {...MERMAID, file: MERMAID.file.replace(/\.ts$/, ".js"), symbol: "openArrow"},
         triangle: {...MERMAID, symbol: "extension"},
         filledDiamond: {...MERMAID, symbol: "composition"},
         hollowDiamond: {...MERMAID, symbol: "aggregation"},
-        packageTab: {...NOMNOML, symbol: "package"}
+        packageTab: {...NOMNOML, symbol: "package"},
+        component: {...DRAWIO, symbol: "ModuleShape.redrawPath (shape=module), v28.2.5"}
+    };
+
+    const component = {
+        viewBox: "0 0 16 20",
+        background: "M5 0H16V20H5V16H0V12H5V8H0V4H5Z",
+        foreground: "M5 4H10V8H5 M5 12H10V16H5"
     };
 
     const diamond = "M 18,7 L9,13 L1,7 L9,1 Z";
@@ -55,5 +68,5 @@
         return "M 0 " + height + " V 0 H " + width + " V " + height + " Z";
     }
 
-    window.PlatSymbols = {SOURCES, markers, ends, packageTab};
+    window.PlatSymbols = {SOURCES, markers, ends, packageTab, component};
 })();
