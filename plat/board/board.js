@@ -169,37 +169,60 @@
         }
     }
 
-    function packageHeading(box, view, parentHeading, measure, collapsed) {
+    function collapsedHeading(box, view, parentHeading, measure) {
+        const {scale, stretch} = view;
+        const inset = 1 / scale;
+        const width = box.width * stretch - 2 * inset;
+        const left = box.x * stretch + inset;
+        const name = box.name.toUpperCase();
+        const nameWidthAt = size => value => measure(value, "meta") * size / 10 * 1.1;
+        let top = box.y;
+        for (let ancestor = parentHeading; ancestor; ancestor = ancestor.parentHeading) {
+            if (left < ancestor.right && left + width > ancestor.left) {
+                top = Math.max(top, ancestor.bottom + inset);
+            }
+        }
+        const availableHeight = box.y + box.height - top;
+        const minimumSize = 8 / scale;
+        const sizeToFitWidth = width * 10 / (measure(name, "meta") * 1.1);
+        const titleSize = Math.min(12 / scale, availableHeight - inset, Math.max(minimumSize, sizeToFitWidth));
+        const displayName = titleSize < minimumSize ? "" :
+            sizeToFitWidth >= minimumSize ? name : layout.shorten(name, width, nameWidthAt(titleSize));
+        const nameWidth = displayName ? nameWidthAt(titleSize)(displayName) : 0;
+        const nameY = top - box.y + (displayName ? availableHeight / 2 : 0);
+        return {name: displayName, titleSize, nameY, nameWidth, inset, left, right: left + nameWidth, parentHeading,
+            bottom: box.y + nameY + (displayName ? titleSize / 2 : 0), fits: Boolean(displayName),
+            summary: box.classCount + (box.classCount === 1 ? " class" : " classes")};
+    }
+
+    function packageHeading(box, view, parentHeading, measure) {
         const {scale, stretch, overview} = view;
         const width = box.width * stretch;
         const height = box.height;
         const component = box.kind === "component";
-        const fullTitleSize = overview ? Math.max(13, 12 / scale) : 13;
+        const titleSize = overview ? Math.max(13, 12 / scale) : 13;
         const metaSize = overview ? Math.max(10, 10 / scale) : 10;
-        const inset = collapsed ? 1 / scale : overview ? Math.max(8, 3 / scale) : 10;
+        const inset = overview ? Math.max(8, 3 / scale) : 10;
         const metaWidth = value => measure(value, "meta") * metaSize / 10;
         const summary = box.classCount + (box.classCount === 1 ? " class" : " classes");
         const iconScale = Math.max(1, 0.8 / scale);
-        const iconSpace = component && !collapsed ? 20 * iconScale : 0;
+        const iconSpace = component ? 20 * iconScale : 0;
         const usable = width - 2 * inset - iconSpace;
         const name = box.name.toUpperCase();
-        const titleSize = collapsed ? Math.min(fullTitleSize, height - 1 / scale,
-            usable * 10 / (measure(name, "meta") * 1.1)) : fullTitleSize;
         const titleWidth = value => measure(value, "meta") * titleSize / 10 * 1.1;
         const widthWithSummary = titleWidth(name) + metaWidth(summary) + inset;
         const compactCount = overview && widthWithSummary > usable &&
             (height < 2 * inset + titleSize + metaSize + 2 / scale || metaWidth(summary) > usable);
         const count = compactCount ? String(box.classCount) : summary;
         const countWidth = metaWidth(count);
-        const inline = overview && !collapsed && titleWidth(name) + countWidth + inset <= usable;
-        const showCount = overview && !collapsed && countWidth <= usable;
-        const displayName = collapsed ? name : layout.shorten(name, usable - (inline ? countWidth + inset : 0), titleWidth);
+        const inline = overview && titleWidth(name) + countWidth + inset <= usable;
+        const showCount = overview && countWidth <= usable;
+        const displayName = layout.shorten(name, usable - (inline ? countWidth + inset : 0), titleWidth);
         const nameWidth = titleWidth(displayName);
         const contentWidth = inline ? nameWidth + countWidth + inset : Math.max(nameWidth, showCount ? countWidth : 0);
         const x = box.x * stretch + inset;
-        const topInset = collapsed ? Math.min(inset, (height - titleSize) / 2) : inset;
-        let top = box.y + topInset;
-        if (component && !collapsed) top += metaSize + 3;
+        let top = box.y + inset;
+        if (component) top += metaSize + 3;
         for (let ancestor = parentHeading; ancestor; ancestor = ancestor.parentHeading) {
             if (x < ancestor.right && x + contentWidth > ancestor.left) {
                 top = Math.max(top, ancestor.bottom + 3 / scale);
@@ -208,9 +231,8 @@
         const nameY = top - box.y + titleSize / 2;
         const countY = inline ? nameY : nameY + (titleSize + metaSize) / 2 + inset / 2;
         const bottom = box.y + (showCount ? countY + metaSize / 2 : nameY + titleSize / 2);
-        const fits = displayName && (collapsed ? titleSize * scale >= 8.5 : showCount) &&
-            (bottom - box.y - height) * scale + (collapsed ? 0.5 : 1) <= 0.001;
-        const role = overview && !collapsed && box.role && bottom + metaSize + inset <= box.y + height ?
+        const fits = displayName && showCount && (bottom - box.y - height) * scale + 1 <= 0.001;
+        const role = overview && box.role && bottom + metaSize + inset <= box.y + height ?
             layout.shorten(box.role, usable, metaWidth) : "";
         return {titleSize, metaSize, name: displayName, nameWidth, nameY, count, countY, showCount, role, inset,
             summary, iconScale, parentHeading,
@@ -339,6 +361,7 @@
 
         const boxes = new Map(diagram.boxes.map(box => [box.id, box]));
         const containers = box => box.kind === "package" || box.kind === "component";
+        const hasPackages = diagram.boxes.some(containers);
         const boxIndex = spatialIndex(diagram.boxes.map((box, index) => ({
             box, index, rect: rectangle(box.x, box.y, box.width, box.height)
         })));
@@ -361,7 +384,7 @@
 
         function viewAt(scale) {
             const overviewLimit = Math.max(0.43, fitScale * 1.12);
-            const overview = scale < overviewLimit;
+            const overview = hasPackages && scale < overviewLimit;
             const progress = Math.log(Math.max(scale, fitScale) / fitScale) / Math.log(overviewLimit / fitScale);
             const stretch = fitStretch ** Math.max(0, 1 - progress);
             const view = {scale, stretch, overview, horizontal: scale * stretch};
@@ -374,11 +397,13 @@
                 if (parent && state(parent) !== "visible") value = "hidden";
                 else if (containers(box)) {
                     const ancestor = overview ? headings.get(parent?.id) : null;
-                    let heading = packageHeading(box, view, ancestor, measure, false);
-                    const small = box.width * view.horizontal < 58 || box.height * scale < 28;
+                    let heading = packageHeading(box, view, ancestor, measure);
+                    const width = box.width * view.horizontal;
+                    const height = box.height * scale;
+                    const small = width < 58 || height < 28;
                     if (overview ? !heading.fits : small) {
-                        heading = packageHeading(box, view, ancestor, measure, true);
-                        value = heading.fits || !parent ? "collapsed" : "hidden";
+                        heading = collapsedHeading(box, view, ancestor, measure);
+                        value = heading.fits || (width >= 12 && height >= 8) || !parent ? "collapsed" : "hidden";
                     } else if (small) value = "collapsed";
                     if (value !== "hidden") headings.set(box.id, heading);
                 } else if (overview) value = "hidden";
@@ -528,8 +553,8 @@
             let y = (before.y - camera.y) / previous.scale * next;
             const box = title && boxes.get(title.parentNode.dataset.element);
             const oldHeading = box && rendered?.headings.get(box.id);
-            if (oldHeading && view.state(box) !== "hidden") {
-                const heading = view.headings.get(box.id);
+            const heading = oldHeading && view.state(box) !== "hidden" && view.headings.get(box.id);
+            if (oldHeading?.nameWidth && heading?.nameWidth) {
                 const offset = (before.x - rendered.x) / rendered.scale - oldHeading.left;
                 const fraction = Math.max(0, Math.min(1, offset / oldHeading.nameWidth));
                 x = (heading.left + fraction * heading.nameWidth) * next;
