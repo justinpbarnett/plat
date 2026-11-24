@@ -17,7 +17,7 @@ nomnoml (package tab)
   https://github.com/skanaar/nomnoml
 
 draw.io (component glyph)
-  Copyright (c) JGraph Holdings Ltd
+  Copyright (c) 2006-2015, JGraph Holdings Ltd.
   Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
   https://github.com/jgraph/drawio
 

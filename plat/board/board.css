@@ -127,7 +127,9 @@ body {
   vector-effect: non-scaling-stroke;
 }
 .edge.dependency, .edge.realization { stroke-dasharray: 6 4; }
-.edge.inferred { opacity: 0.45; }
+[data-detail="far"] .edge { stroke: var(--muted); }
+[data-detail="far"] .edge.inferred { stroke: #9098A5; stroke-dasharray: 4 3; }
+#open-overview .marker-open { stroke: #B6BECB; stroke-width: 1.4; }
 .edge-label {
   fill: var(--mem-fill);
   stroke: var(--bg);

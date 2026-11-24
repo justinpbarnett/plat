@@ -25,7 +25,12 @@
         filledDiamond: {...MERMAID, symbol: "composition"},
         hollowDiamond: {...MERMAID, symbol: "aggregation"},
         packageTab: {...NOMNOML, symbol: "package"},
-        component: {...DRAWIO, symbol: "ModuleShape.redrawPath (shape=module), v28.2.5"}
+        component: {
+            ...DRAWIO,
+            symbol: "ModuleShape.redrawPath (shape=module), v28.2.5",
+            sourceUrl: "https://github.com/jgraph/drawio/blob/eaae294cba5010e3a9d04b685407e79512f88d2d/src/main/webapp/js/grapheditor/Shapes.js#L2963-L3015",
+            normalization: "Evaluate at w=32, h=50 with defaults jettyWidth=20, jettyHeight=10; map x to x/2 and y to 2*y/5, then encode the background and foreground commands as SVG paths in the 16 × 20 viewBox."
+        }
     };
 
     const component = {
