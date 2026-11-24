@@ -279,7 +279,7 @@ sealed class Extractor(CSharpCompilation compilation)
 
     private void ReadBase(Part part, TypeSyntax syntax)
     {
-        var type = Resolve(syntax, part.Symbol.ContainingNamespace);
+        var type = Resolve(syntax);
         var target = ClassifierFor(type);
         if (target is not null)
         {
@@ -424,10 +424,10 @@ sealed class Extractor(CSharpCompilation compilation)
         var definition = Definition(symbol);
         if (SymbolEqualityComparer.Default.Equals(symbol, definition))
         {
-            var (target, multiplicity) = FieldTarget(syntax, part.Symbol.ContainingNamespace);
+            var (target, multiplicity) = FieldTarget(syntax);
             fields.Add(new Field(part.Owner, definition, name, site, target, multiplicity));
         }
-        RememberCreation(definition, FindCreation(initializer, part.Symbol.ContainingNamespace));
+        RememberCreation(definition, FindCreation(initializer));
     }
 
     private void ReadConstructorAssignments(Part part, ConstructorDeclarationSyntax constructor)
@@ -465,7 +465,7 @@ sealed class Extractor(CSharpCompilation compilation)
         var localMember = SymbolEqualityComparer.Default.Equals(declaringType, part.Symbol.OriginalDefinition);
         if (!localMember && !IsBaseType(part.Symbol, declaringType))
             return;
-        if (FindCreation(right, part.Symbol.ContainingNamespace, tuplePath) is not { } creation)
+        if (FindCreation(right, tuplePath) is not { } creation)
             return;
         if (localMember)
         {
@@ -525,24 +525,24 @@ sealed class Extractor(CSharpCompilation compilation)
         }
     }
 
-    private Creation? FindCreation(ExpressionSyntax? initializer, INamespaceSymbol ns,
+    private Creation? FindCreation(ExpressionSyntax? initializer,
         List<(int Index, int Length)>? tuplePath = null, int depth = 0)
     {
         if (initializer is null)
             return null;
         var value = UnwrapValue(initializer);
         if (value is ConditionalExpressionSyntax conditional)
-            return FindCreation(conditional.WhenTrue, ns, tuplePath, depth) is { } whenTrue
-                && whenTrue.Target == FindCreation(conditional.WhenFalse, ns, tuplePath, depth)?.Target
+            return FindCreation(conditional.WhenTrue, tuplePath, depth) is { } whenTrue
+                && whenTrue.Target == FindCreation(conditional.WhenFalse, tuplePath, depth)?.Target
                 ? new Creation(whenTrue.Target, conditional) : null;
         if (tuplePath is not null && depth < tuplePath.Count)
         {
             var (index, length) = tuplePath[depth];
             return value is TupleExpressionSyntax tuple && tuple.Arguments.Count == length
-                ? FindCreation(tuple.Arguments[index].Expression, ns, tuplePath, depth + 1) : null;
+                ? FindCreation(tuple.Arguments[index].Expression, tuplePath, depth + 1) : null;
         }
         return value is BaseObjectCreationExpressionSyntax creation
-            && ClassifierFor(CreatedType(creation, ns, model.GetTypeInfo(creation).Type)) is { } target
+            && ClassifierFor(CreatedType(creation, model.GetTypeInfo(creation).Type)) is { } target
             ? new Creation(target, creation) : null;
     }
 
@@ -555,9 +555,9 @@ sealed class Extractor(CSharpCompilation compilation)
         owned.Add(creation);
     }
 
-    private ITypeSymbol? CreatedType(BaseObjectCreationExpressionSyntax creation, INamespaceSymbol ns, ITypeSymbol? type) =>
+    private ITypeSymbol? CreatedType(BaseObjectCreationExpressionSyntax creation, ITypeSymbol? type) =>
         (type is null || type.TypeKind == TypeKind.Error) && creation is ObjectCreationExpressionSyntax explicitCreation
-            ? Resolve(explicitCreation.Type, ns) : type;
+            ? Resolve(explicitCreation.Type) : type;
 
     private void ReadFieldRelationships()
     {
@@ -582,15 +582,15 @@ sealed class Extractor(CSharpCompilation compilation)
         TypeUse(field.Owner, field.Owner.Package, target, site);
     }
 
-    private (Classifier? Target, string? Multiplicity) FieldTarget(TypeSyntax syntax, INamespaceSymbol ns)
+    private (Classifier? Target, string? Multiplicity) FieldTarget(TypeSyntax syntax)
     {
         var optional = syntax is NullableTypeSyntax;
         if (syntax is NullableTypeSyntax nullable)
             syntax = nullable.ElementType;
         if (syntax is ArrayTypeSyntax array)
-            return (CollectionTarget(Resolve(array.ElementType, ns)), "0..*");
+            return (CollectionTarget(Resolve(array.ElementType)), "0..*");
 
-        var type = Resolve(syntax, ns);
+        var type = Resolve(syntax);
         if (type is IArrayTypeSymbol arrayType)
             return (CollectionTarget(arrayType.ElementType), "0..*");
         if (type is INamedTypeSymbol { TypeKind: not TypeKind.Error } named)
@@ -598,15 +598,15 @@ sealed class Extractor(CSharpCompilation compilation)
             var arguments = RightmostName(syntax) is GenericNameSyntax generic ? generic.TypeArgumentList.Arguments : default;
             var argument = CollectionArgument(PackageName(named.ContainingNamespace), named.Name, named.Arity);
             if (argument >= 0)
-                return (CollectionTarget(ResolveArgument(arguments, named, argument, ns)), "0..*");
+                return (CollectionTarget(ResolveArgument(arguments, named, argument)), "0..*");
             if (named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
-                return (ClassifierFor(ResolveArgument(arguments, named, 0, ns)), "0..1");
+                return (ClassifierFor(ResolveArgument(arguments, named, 0)), "0..1");
             return (ClassifierFor(named), optional || named.NullableAnnotation == NullableAnnotation.Annotated ? "0..1" : "1");
         }
 
         if (ExternalName(syntax) is (var externalNamespace, GenericNameSyntax { Arity: 1 } dbSet)
             && dbSet.Identifier.ValueText == "DbSet" && externalNamespace is null or "Microsoft.EntityFrameworkCore" or "System.Data.Entity")
-            return (CollectionTarget(Resolve(dbSet.TypeArgumentList.Arguments[0], ns)), "0..*");
+            return (CollectionTarget(Resolve(dbSet.TypeArgumentList.Arguments[0])), "0..*");
         return (null, null);
     }
 
@@ -614,10 +614,10 @@ sealed class Extractor(CSharpCompilation compilation)
         element is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable
             ? nullable.TypeArguments[0] : element);
 
-    private ITypeSymbol? ResolveArgument(SeparatedSyntaxList<TypeSyntax> arguments, INamedTypeSymbol type, int index, INamespaceSymbol ns)
+    private ITypeSymbol? ResolveArgument(SeparatedSyntaxList<TypeSyntax> arguments, INamedTypeSymbol type, int index)
     {
         if (arguments.Count > index)
-            return Resolve(arguments[index], ns);
+            return Resolve(arguments[index]);
         return type.TypeArguments.Length > index ? type.TypeArguments[index] : null;
     }
 
@@ -688,7 +688,7 @@ sealed class Extractor(CSharpCompilation compilation)
     private SemanticModel ModelFor(SyntaxNode syntax) =>
         syntax.SyntaxTree == model.SyntaxTree ? model : compilation.GetSemanticModel(syntax.SyntaxTree);
 
-    private ITypeSymbol? Resolve(TypeSyntax syntax, INamespaceSymbol ns)
+    private ITypeSymbol? Resolve(TypeSyntax syntax)
     {
         var semanticModel = ModelFor(syntax);
         var type = semanticModel.GetTypeInfo(syntax).Type;
@@ -698,14 +698,14 @@ sealed class Extractor(CSharpCompilation compilation)
         var wrongArity = info.CandidateReason == CandidateReason.WrongArity;
         if (!wrongArity && type is { TypeKind: not TypeKind.Error })
             return type;
-        var recovered = syntax is SimpleNameSyntax name ? Recover(name, ns, info) : null;
+        var recovered = syntax is SimpleNameSyntax name ? Recover(name, info) : null;
         return recovered ?? (wrongArity ? null : type);
     }
 
     private static bool IsUnbound(SymbolInfo info) =>
         info.CandidateReason == CandidateReason.None && info.Symbol is null or IErrorTypeSymbol;
 
-    private INamedTypeSymbol? Recover(SimpleNameSyntax syntax, INamespaceSymbol ns, SymbolInfo info)
+    private INamedTypeSymbol? Recover(SimpleNameSyntax syntax, SymbolInfo info)
     {
         if (info.Symbol is not (null or IErrorTypeSymbol) || info.CandidateReason is not (CandidateReason.None or CandidateReason.WrongArity)
             || syntax.FirstAncestorOrSelf<UsingDirectiveSyntax>() is not null)
@@ -738,26 +738,7 @@ sealed class Extractor(CSharpCompilation compilation)
                 .Take(2).ToArray();
             return candidatesFromSdk.Length == 1 ? candidatesFromSdk[0] : null;
         }
-        return ambient.Length switch
-        {
-            0 => RecoverShopType(syntax, ns),
-            1 => ambient[0],
-            _ => null
-        };
-    }
-
-    private INamedTypeSymbol? RecoverShopType(SimpleNameSyntax syntax, INamespaceSymbol ns)
-    {
-        var name = syntax.Identifier.ValueText;
-        if (syntax.Arity != 0 || syntax.SyntaxTree.FilePath != "Shop/Order.cs"
-            || name is not ("Entity" or "IPriced" or "Line" or "Customer" or "Audit")
-            || PackageName(ns) != "Shop.Orders"
-            || syntax.FirstAncestorOrSelf<BaseTypeDeclarationSyntax>() is not ClassDeclarationSyntax
-                { TypeParameterList: null, Parent: BaseNamespaceDeclarationSyntax } order || order.Identifier.ValueText != "Order")
-            return null;
-        var type = compilation.Assembly.GetTypeByMetadataName($"Shop.Model.{name}");
-        return type is { IsFileLocal: false } && type.Locations.Any(location => location.SourceTree?.FilePath == "Shop/Model.cs")
-            ? type : null;
+        return ambient.Length == 1 ? ambient[0] : null;
     }
 
     private IEnumerable<UsingDirectiveSyntax> VisibleUsings(SyntaxNode syntax)
@@ -820,7 +801,7 @@ sealed class Extractor(CSharpCompilation compilation)
             var types = model.GetTypeInfo(expression);
             if (expression is BaseObjectCreationExpressionSyntax creation)
             {
-                var created = CreatedType(creation, ns, types.Type);
+                var created = CreatedType(creation, types.Type);
                 UseType(created, owner, ns, creation);
                 if (!SymbolEqualityComparer.Default.Equals(created, types.ConvertedType))
                     UseType(types.ConvertedType, owner, ns, creation);
@@ -849,7 +830,7 @@ sealed class Extractor(CSharpCompilation compilation)
                 break;
             case null when node is SimpleNameSyntax name
                 && name.Parent is not QualifiedNameSyntax and not AliasQualifiedNameSyntax && SyntaxFacts.IsInTypeOnlyContext(name):
-                UseType(Recover(name, ns, info), owner, ns, node);
+                UseType(Recover(name, info), owner, ns, node);
                 break;
         }
     }
