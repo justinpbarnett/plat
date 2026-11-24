@@ -86,6 +86,11 @@
         };
     }
 
+    function outset(rect, margin) {
+        return {left: rect.left - margin, right: rect.right + margin,
+            top: rect.top - margin, bottom: rect.bottom + margin};
+    }
+
     function clamp(value, low, high) {
         return Math.max(low, Math.min(high, value));
     }
@@ -179,7 +184,7 @@
     const sides = ["right", "left", "bottom", "top"];
     const steps = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
-    function routeAround(start, finish, target, frames, area, scale, phase, occupied, limit) {
+    function* routeAround(start, finish, target, frames, area, scale, phase, occupied, limit) {
         function coordinates(key, lower, upper) {
             const low = area[lower];
             const high = area[upper];
@@ -219,6 +224,7 @@
         }
         for (const port of start) offer(cols.get(port.x), rows.get(port.y), port.direction, port.penalty, null, port);
         while (queue.size && limit-- > 0) {
+            if (limit % 64 === 0) yield;
             const current = queue.pop();
             if (current.cost !== costs.get(current.id)) continue;
             const {col, row} = current;
@@ -277,9 +283,11 @@
         return [];
     }
 
-    function connectorTracks(scale, avoidObstacles) {
+    const routePadding = 24;
+
+    function connectorTracks(scale) {
         const lanes = [new Map(), new Map()];
-        const exact = avoidObstacles ? [new Map(), new Map()] : null;
+        const exact = [new Map(), new Map()];
         let routed = 0;
         const bucket = value => Math.floor(value * scale / 8);
         function reserve(axis, cross, a, b) {
@@ -288,10 +296,8 @@
             if (!lanes[axis].has(key)) lanes[axis].set(key, []);
             const lane = {cross, start: Math.min(a, b), end: Math.max(a, b)};
             lanes[axis].get(key).push(lane);
-            if (exact) {
-                if (!exact[axis].has(cross)) exact[axis].set(cross, []);
-                exact[axis].get(cross).push(lane);
-            }
+            if (!exact[axis].has(cross)) exact[axis].set(cross, []);
+            exact[axis].get(cross).push(lane);
         }
         function occupied(axis, cross, start, end) {
             return exact[axis].get(cross)?.some(lane => start < lane.end && end > lane.start);
@@ -344,7 +350,7 @@
                 else reserve(1, a.x, a.y, b.y);
             }
         }
-        function connect(from, to, labeled, obstacles, required) {
+        function* connect(from, to, labeled, obstacles, required, area) {
             const clearance = (labeled ? 14 : 2) / scale;
             const xGap = Math.max(to.left - from.right, from.left - to.right);
             const yGap = Math.max(to.top - from.bottom, from.top - to.bottom);
@@ -387,18 +393,39 @@
             const bend = track(1 - axis, low, high, exterior ? low : (low + high) / 2,
                 Math.min(first, last), Math.max(first, last), clearance);
             const point = horizontal ? (along, cross) => ({x: along, y: cross}) : (along, cross) => ({x: cross, y: along});
-            let points = [point(startAt, first), point(bend, first), point(bend, last), point(endAt, last)].filter(
+            const dogleg = at => [point(startAt, first), point(at, first), point(at, last), point(endAt, last)].filter(
                 (p, i, all) => !i || p.x !== all[i - 1].x || p.y !== all[i - 1].y);
+            const direct = dogleg(bend);
+            let points = direct;
+            function sharesTrack(line, used) {
+                return line.top === line.bottom ? used(0, line.top, line.left, line.right) :
+                    used(1, line.left, line.top, line.bottom);
+            }
             function blocked(first, last, used) {
                 const line = segment(first, last);
-                const flat = line.top === line.bottom;
-                return obstacles(line).some(rect => crosses(line, rect)) || (flat ?
-                    used(0, line.top, line.left, line.right) : used(1, line.left, line.top, line.bottom));
+                return sharesTrack(line, used) || obstacles(line).some(rect => crosses(line, rect));
             }
             const approach = 8 / scale;
-            if (obstacles && (points.length < 2 || Math.abs(points.at(-1).x - points.at(-2).x) +
-                Math.abs(points.at(-1).y - points.at(-2).y) < approach ||
-                points.slice(1).some((p, i) => blocked(points[i], p, crowded)))) {
+            if (obstacles) {
+                function clear(path, used) {
+                    if (path.length < 2) return false;
+                    const last = path.at(-1);
+                    const lead = path.at(-2);
+                    return Math.abs(last.x - lead.x) + Math.abs(last.y - lead.y) >= approach &&
+                        !path.slice(1).some((p, i) => blocked(path[i], p, used));
+                }
+                if (!clear(direct, crowded)) {
+                    points = undefined;
+                    for (const fraction of [0.2, 0.8, 0, 1]) {
+                        const path = dogleg(low + fraction * (high - low));
+                        if (!clear(path, crowded)) continue;
+                        points = path;
+                        break;
+                    }
+                    if (!points && required && clear(direct, occupied)) points = direct;
+                }
+            }
+            if (!points) {
                 const phase = 0.25 + 0.5 * (++routed * 0.618033988749895 % 1);
                 function ports(rect, other, preferredSide, preferredCross, reach, used) {
                     const inward = contains(rect, other);
@@ -426,31 +453,19 @@
                         });
                     });
                 }
-                const pad = 24 / scale;
-                const area = {left: Math.min(from.left, to.left) - pad, right: Math.max(from.right, to.right) + pad,
-                    top: Math.min(from.top, to.top) - pad, bottom: Math.max(from.bottom, to.bottom) + pad};
-                function search(frames, used, limit, reach = approach) {
+                const frames = obstacles(area);
+                function* search(used, limit, reach = approach) {
                     const start = ports(from, to, a, first, Math.min(reach, 4 / scale), used);
                     const finish = ports(to, from, b, last, reach, used);
                     if (!start.length || !finish.length) return [];
-                    return routeAround(start, finish, to, frames, area, scale, phase, used, limit);
+                    return yield* routeAround(start, finish, to, frames, area, scale, phase, used, limit);
                 }
-                points = search(obstacles(area), crowded, required ? 18000 : 4500);
-                if (!points.length && required) {
-                    const all = obstacles({left: -Infinity, right: Infinity, top: -Infinity, bottom: Infinity});
-                    for (const rect of all) {
-                        area.left = Math.min(area.left, rect.left - pad);
-                        area.right = Math.max(area.right, rect.right + pad);
-                        area.top = Math.min(area.top, rect.top - pad);
-                        area.bottom = Math.max(area.bottom, rect.bottom + pad);
-                    }
-                    points = search(all, occupied, 32000);
-                    for (const reach of [approach, 4 / scale, 1 / scale, 0.01 / scale]) {
-                        if (points.length) break;
-                        points = search(all, () => false, Infinity, reach);
-                    }
-                }
+                points = yield* search(crowded, required ? 1200 : 2400);
+                if (!points.length) points = yield* search(occupied, labeled ? 12000 : 3000, 4 / scale);
+                if (!points.length && labeled) points = yield* search(occupied, 12000, 1 / scale);
+                if (!points.length && required) points = direct;
             }
+            if (points.slice(1).some((p, i) => sharesTrack(segment(points[i], p), occupied))) return [];
             add(points);
             return points;
         }
@@ -554,18 +569,10 @@
         return labels;
     }
 
-    function indexedEdges(paths, markerMargin) {
-        const entries = [];
-        for (const [index, {edge, points, labels}] of paths.entries()) {
-            for (let step = 1; step < points.length; step++) {
-                entries.push({index, rect: segment(points[step - 1], points[step])});
-            }
-            const tip = symbols.ends[edge.kind].side === "start" ? points[0] : points.at(-1);
-            entries.push({index, rect: rectangle(tip.x - markerMargin, tip.y - markerMargin,
-                2 * markerMargin, 2 * markerMargin)});
-            for (const {rect} of labels) entries.push({index, rect});
-        }
-        return spatialIndex(entries);
+    function edgeBounds({edge, points, labels}, markerMargin) {
+        const segments = points.slice(1).map((point, i) => segment(points[i], point));
+        const tip = symbols.ends[edge.kind].side === "start" ? points[0] : points.at(-1);
+        return [...segments, outset(segment(tip, tip), markerMargin), ...labels.map(({rect}) => rect)];
     }
 
     function group(parent, box) {
@@ -808,6 +815,11 @@
             else classifiers.push({box, index, rect: rectangle(box.x, box.y, box.width, box.height)});
         }
         const classifierIndex = spatialIndex(classifiers);
+        const detailPaths = diagram.edges.filter(edge => edge.points.length >= 2).map(edge => {
+            const path = {edge, points: edge.points, labels: edgeLabels(edge, metrics, 1, 3)};
+            return {...path, bounds: edgeBounds(path, 18)};
+        });
+        const detailIndex = spatialIndex(detailPaths.flatMap(({bounds}, index) => bounds.map(rect => ({index, rect}))));
         const defs = svg("defs", {}, board);
         installMarkers(defs, "", 1);
         const overviewDefs = svg("defs", {}, board);
@@ -989,8 +1001,15 @@
             return packageView = {...view, state, headings, packageIndex, allExpanded};
         }
 
-        function planEdges(view, labelScale, labelStroke, markerScale) {
+        function prepareEdges(view, labelScale, labelStroke, markerScale) {
             const {overview, state, headings, packageIndex, scale} = view;
+            const routingScale = !overview && view.allExpanded ? 1 : scale;
+            const frames = new Map();
+            function frameFor(box) {
+                if (!frames.has(box)) frames.set(box, headings.get(box.id)?.frame ??
+                    rectangle(box.x, box.y, box.width, box.height));
+                return frames.get(box);
+            }
             const endpoints = new Map();
             function visibleEndpoint(id) {
                 if (!endpoints.has(id)) {
@@ -1015,7 +1034,7 @@
             const pairKey = (from, to) => JSON.stringify([from, to]);
             const imports = [];
             const importPairs = new Set();
-            if (!overview || scale > fitScale) {
+            if (!overview || (view !== fittedView && scale > fitScale)) {
                 for (const edge of diagram.packageImports) {
                     const from = boxes.get(edge.from);
                     const to = boxes.get(edge.to);
@@ -1027,13 +1046,15 @@
             const inferred = new Map();
             const resolvedGroups = [];
             const explicit = new Set();
-            for (const edge of overview ? diagram.packageEdges : diagram.edges) {
+            for (const edge of overview ? diagram.packageEdges : view.allExpanded ? [] : diagram.edges) {
                 let from = visibleEndpoint(edge.from);
                 let to = visibleEndpoint(edge.to);
                 if (!from || !to || (from === to && (overview || state(from) === "collapsed"))) continue;
                 if (!overview || edge.explicit) {
                     if (overview) explicit.add(pairKey(from.id, to.id));
-                    resolvedGroups.push({edge, from, to});
+                    if (overview || state(from) === "collapsed" || state(to) === "collapsed") {
+                        resolvedGroups.push({edge, from, to});
+                    }
                     continue;
                 }
                 if (importPairs.has(pairKey(edge.from, edge.to))) continue;
@@ -1050,46 +1071,34 @@
                 if (!inferred.has(key)) inferred.set(key, {edge, from, to, count: 0});
                 inferred.get(key).count++;
             }
-            const frameFor = box => headings.get(box.id)?.frame ?? rectangle(box.x, box.y, box.width, box.height);
-            const inferredLinks = [...inferred].filter(([key]) => !explicit.has(key)).map(([, link]) => link);
-            const candidates = Math.min(inferredLinks.length, capacity * 2);
-            if (inferredLinks.length > capacity) {
-                const centerDistance = ({from, to}) => {
-                    const a = frameFor(from);
-                    const b = frameFor(to);
-                    return Math.abs(a.left + a.right - b.left - b.right) + Math.abs(a.top + a.bottom - b.top - b.bottom);
-                };
-                const ports = new Map();
-                for (let index = 0; index < candidates; index++) {
-                    let best = index;
-                    let priority = -Infinity;
-                    for (let i = index; i < inferredLinks.length; i++) {
-                        const {from, to, count} = inferredLinks[i];
-                        const used = (ports.get(from) ?? 0) + (ports.get(to) ?? 0);
-                        const score = Math.log1p(count) - used * 0.7 - centerDistance(inferredLinks[i]) * scale / 1200;
-                        if (score <= priority) continue;
-                        priority = score;
-                        best = i;
-                    }
-                    [inferredLinks[index], inferredLinks[best]] = [inferredLinks[best], inferredLinks[index]];
-                    const {from, to} = inferredLinks[index];
-                    for (const box of [from, to]) ports.set(box, (ports.get(box) ?? 0) + 1);
-                }
-            }
-            const tracks = connectorTracks(!overview && view.allExpanded ? 1 : scale, overview || imports.length > 0);
-            const paths = [];
-            const labelFrames = [];
-            for (const link of resolvedGroups) {
+            resolvedGroups.push(...imports);
+            for (const [key, link] of inferred) if (!explicit.has(key)) resolvedGroups.push(link);
+            const markerMargin = 18 * markerScale;
+            const candidates = spatialIndex(resolvedGroups.map(link => {
                 const {edge, from, to} = link;
-                if (!overview && state(from) !== "collapsed" && state(to) !== "collapsed") {
-                    link.points = edge.points;
-                    if (!view.allExpanded || imports.length) tracks.add(link.points);
+                const a = frameFor(from);
+                const b = frameFor(to);
+                const region = outset({left: Math.min(a.left, b.left), right: Math.max(a.right, b.right),
+                    top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom)}, routePadding / routingScale);
+                const labelMargin = Math.max(0, ...[edge.label, edge.multiplicity].filter(Boolean).map(label =>
+                    (metrics(label, "meta").width + 30) * Math.max(1, labelScale) + labelStroke));
+                const distance = Math.abs(a.left + a.right - b.left - b.right) +
+                    Math.abs(a.top + a.bottom - b.top - b.bottom);
+                return {...link, a, b, region, distance, rect: outset(region, Math.max(markerMargin, labelMargin))};
+            }));
+            const tracks = connectorTracks(routingScale);
+            const labelFrames = [];
+            const seeded = new Set();
+            function* plan({edge, from, to, count, packageImport, a, b, region}) {
+                if (!overview) {
+                    for (const {index} of detailIndex(region)) {
+                        if (seeded.has(index)) continue;
+                        const path = detailPaths[index];
+                        if (!detailVisible(view, path.edge)) continue;
+                        seeded.add(index);
+                        tracks.add(path.points);
+                    }
                 }
-            }
-            resolvedGroups.push(...imports, ...inferredLinks.slice(0, candidates));
-            let drawnInferred = 0;
-            for (const {edge, from, to, count, packageImport, points: existing} of resolvedGroups) {
-                if (count && drawnInferred >= capacity) break;
                 let obstacles;
                 if (overview || packageImport) {
                     const enclosing = new Set([null]);
@@ -1108,20 +1117,20 @@
                     ];
                 }
                 const labeled = (overview || packageImport) && edge.label;
-                let points = existing ?? tracks.connect(frameFor(from), frameFor(to), labeled,
-                    obstacles, packageImport || edge.explicit || !liftInferred);
-                if (packageImport && points.length < 2) {
-                    points = tracks.connect(frameFor(from), frameFor(to), labeled);
-                }
-                if (points.length < 2) continue;
-                if (count) drawnInferred++;
+                const points = yield* tracks.connect(a, b, labeled, obstacles, packageImport || edge.explicit, region);
+                if (points.length < 2) return null;
                 const resolved = {...edge, from: from.id, to: to.id, points, count};
                 const labels = edgeLabels(resolved, metrics, labelScale, labelStroke, obstacles && (area =>
                     obstacles(area).some(rect => overlaps(area, rect)) || labelFrames.some(rect => overlaps(area, rect))));
                 if (overview) labelFrames.push(...labels.map(({rect}) => rect));
-                paths.push({edge: resolved, points, labels});
+                const path = {edge: resolved, points, labels};
+                return {...path, bounds: edgeBounds(path, markerMargin)};
             }
-            return {paths, index: indexedEdges(paths, 18 * markerScale)};
+            return {candidates, capacity, plan, labelScale, labelStroke, markerScale};
+        }
+
+        function detailVisible(view, edge) {
+            return view.state(boxes.get(edge.from)) === "visible" && view.state(boxes.get(edge.to)) === "visible";
         }
 
         function edgeView(view) {
@@ -1129,9 +1138,73 @@
             const labelScale = overview ? 1.1 / scale : 1;
             const labelStroke = overview ? 3 / scale : 3;
             const markerScale = overview ? Math.max(1, 0.85 / scale) : 1;
-            view.edges ??= !overview && view.allExpanded ? (detailEdges ??= planEdges(view, 1, 3, 1)) :
-                planEdges(view, labelScale, labelStroke, markerScale);
-            return {labelScale, labelStroke, markerScale};
+            return view.edges ??= !overview && view.allExpanded ? (detailEdges ??= prepareEdges(view, 1, 3, 1)) :
+                prepareEdges(view, labelScale, labelStroke, markerScale);
+        }
+
+        function visibleRoutes(edges, area, scale) {
+            const {candidates, capacity, plan} = edges;
+            let work = edges.work;
+            if (!work || Object.keys(area).some(key => area[key] !== work.area[key])) {
+                const required = [];
+                const inferred = [];
+                for (const link of candidates(area)) {
+                    if (link.count) inferred.push(link);
+                    else {
+                        const {a, b, edge, distance} = link;
+                        const relevance = Number(Boolean(edge.explicit)) * 4 + Number(overlaps(a, area)) +
+                            Number(overlaps(b, area)) - Math.min(0.9, distance * scale / 8000);
+                        required.push({link, relevance});
+                    }
+                }
+                required.sort((a, b) => b.relevance - a.relevance);
+                const ports = new Map();
+                const nextInferred = [];
+                for (let i = 0; i < Math.min(capacity * 2, inferred.length); i++) {
+                    let best = i;
+                    let priority = -Infinity;
+                    for (let j = i; j < inferred.length; j++) {
+                        const {from, to, count, distance} = inferred[j];
+                        const used = (ports.get(from) ?? 0) + (ports.get(to) ?? 0);
+                        const score = Math.log1p(count) - used * 0.7 - distance * scale / 1200;
+                        if (score <= priority) continue;
+                        priority = score;
+                        best = j;
+                    }
+                    [inferred[i], inferred[best]] = [inferred[best], inferred[i]];
+                    const link = inferred[i];
+                    nextInferred.push(link);
+                    for (const box of [link.from, link.to]) ports.set(box, (ports.get(box) ?? 0) + 1);
+                }
+                work = edges.work = {area, links: [], cursor: 0, inferred: 0, paths: []};
+                for (const {link} of required) {
+                    if (link.path === undefined) work.links.push(link);
+                    else if (link.path?.bounds.some(rect => overlaps(area, rect))) work.paths.push(link.path);
+                }
+                work.links.push(...nextInferred);
+            }
+            const deadline = performance.now() + 6;
+            while (work.cursor < work.links.length && performance.now() < deadline) {
+                const link = work.links[work.cursor];
+                if (link.count && work.inferred >= capacity) {
+                    work.cursor = work.links.length;
+                    break;
+                }
+                if (link.path === undefined) {
+                    work.job ??= plan(link);
+                    const step = work.job.next();
+                    if (!step.done) continue;
+                    link.path = step.value;
+                    work.job = undefined;
+                }
+                if (link.path?.bounds.some(rect => overlaps(area, rect))) {
+                    work.paths.push(link.path);
+                    if (link.count) work.inferred++;
+                }
+                work.cursor++;
+            }
+            if (work.cursor < work.links.length) scheduleDraw();
+            return work.paths;
         }
 
         function draw() {
@@ -1143,7 +1216,11 @@
             const {overview, state, headings} = view;
             const area = rectangle(-x / scale, -y / scale, width / scale, height / scale);
             const anchor = anchoredTitle && overlaps(area, anchoredTitle.heading.frame) ? anchoredTitle : undefined;
-            const {labelScale, labelStroke, markerScale} = edgeView(view);
+            const edges = edgeView(view);
+            const {labelScale, labelStroke, markerScale} = edges;
+            const routes = visibleRoutes(edges, area, scale);
+            if (rendered?.view === view && rendered.scale === scale && rendered.x === x && rendered.y === y &&
+                rendered.routes === routes && rendered.routeCount === routes.length && rendered.anchorHeading === anchor?.heading) return;
             const close = scale >= Math.max(0.96, fitScale * 1.65);
             if (overview && markerScale !== overviewScale) {
                 overviewScale = markerScale;
@@ -1154,11 +1231,10 @@
             world.setAttribute("transform", "translate(" + x + " " + y + ") scale(" + scale + ")");
             const layers = [svg("g"), svg("g"), svg("g"), svg("g")];
             let drawn = 0;
-            const visibleEdges = new Set(view.edges.index(area).map(entry => entry.index));
-            const paths = [...visibleEdges].sort((a, b) => a - b).map(index => {
-                const path = view.edges.paths[index];
-                return {...path, labels: path.labels.filter(({rect}) => overlaps(area, rect))};
-            });
+            const fixed = overview ? [] : [...new Set(detailIndex(area).map(({index}) => index))]
+                .sort((a, b) => a - b).map(index => detailPaths[index]).filter(({edge}) => detailVisible(view, edge));
+            const paths = [...fixed, ...routes].map(path =>
+                ({...path, labels: path.labels.filter(({rect}) => overlaps(area, rect))}));
             if (overview) paths.sort((a, b) => Number(Boolean(a.edge.explicit)) - Number(Boolean(b.edge.explicit)));
             const widths = overview ? paths.map(() => strokeWidth) : edgeWidths(paths, scale, strokeWidth);
             for (const [index, path] of paths.entries()) {
@@ -1183,7 +1259,7 @@
                 drawn++;
             }
             world.replaceChildren(...layers);
-            rendered = {view, scale, x, y, anchorText, anchorHeading: anchor?.heading};
+            rendered = {view, scale, x, y, anchorText, anchorHeading: anchor?.heading, routes, routeCount: routes.length};
             const percentage = scale * 100;
             zoom.value = (percentage >= 10 ? percentage.toFixed(0) : Number(percentage.toPrecision(2))) + "%";
             stats.textContent = diagram.boxes.length + " elements · " + drawn + " shapes · " +
@@ -1205,7 +1281,7 @@
             fitStretchX = overview ? Math.min(5, (width - margin) / bounds.width / fitScale) : 1;
             fitStretchY = overview ? Math.min(5, (height - margin) / bounds.height / fitScale) : 1;
             fittedView = viewAt(fitScale);
-            const {markerScale} = edgeView(fittedView);
+            packageView = undefined;
             const scene = {left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity};
             function include(rect) {
                 scene.left = Math.min(scene.left, rect.left);
@@ -1217,14 +1293,12 @@
             for (const {box, rect} of classifiers) {
                 if (fittedView.state(box) === "visible") include(rect);
             }
-            const marker = 18 * markerScale;
-            for (const {edge, points, labels} of fittedView.edges.paths) {
-                for (const {x, y} of points) include(rectangle(x, y, 0, 0));
-                const {x, y} = symbols.ends[edge.kind].side === "start" ? points[0] : points.at(-1);
-                include(rectangle(x - marker, y - marker, 2 * marker, 2 * marker));
-                for (const {rect} of labels) include(rect);
+            if (!fittedView.overview) {
+                for (const {edge, bounds} of detailPaths) {
+                    if (detailVisible(fittedView, edge)) bounds.forEach(include);
+                }
             }
-            const padding = Math.min(12, margin / 2);
+            const padding = Math.min(routePadding, margin / 2);
             fitScale = Math.min(fitScale, (width - 2 * padding) / (scene.right - scene.left),
                 (height - 2 * padding) / (scene.bottom - scene.top));
             return {scale: fitScale, x: (width - (scene.left + scene.right) * fitScale) / 2,
