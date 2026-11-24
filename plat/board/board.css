@@ -90,6 +90,7 @@ body {
   font: var(--tab-weight) var(--tab-size) var(--tab-font);
   letter-spacing: var(--tab-ls);
   text-transform: var(--tab-tt);
+  pointer-events: bounding-box;
 }
 .overview-title, .collapsed-title { fill: var(--ink); }
 [data-detail="far"] .package-heading text {

@@ -6,6 +6,7 @@
     const MEMBER_LIMIT = 8;
     const LAYER_LIMIT = 10;
     const ITEM_GAP = 20;
+    const SHELF_STEP = 36;
     const TRACK_STEP = 3;
     const BOUNDARY_STEP = 2;
     const PORT_STEP = 3;
@@ -329,11 +330,46 @@
 
     function isolatedRows(items, right) {
         if (!items.length) return [];
-        const width = items.reduce((sum, item) => sum + item.width, 0);
-        const height = items.reduce((sum, item) => sum + item.height, 0);
-        const ratio = right ? width / (height * 1.6) : height * 1.6 / width;
-        const columns = Math.min(LAYER_LIMIT, Math.max(1, Math.ceil(Math.sqrt(items.length * ratio))));
-        return chunks(items, columns);
+        let best;
+        let cost = Infinity;
+        for (let columns = 1; columns <= Math.min(items.length, LAYER_LIMIT); columns++) {
+            const rows = chunks(items, columns);
+            const cross = Math.max(...rows.map(row => row.reduce((sum, box) => sum +
+                (right ? box.height : box.width) + ITEM_GAP, 0)));
+            const main = rows.reduce((sum, row) => sum + Math.max(...row.map(box => right ? box.width : box.height)) +
+                ITEM_GAP, 0);
+            const width = right ? main : cross;
+            const height = right ? cross : main;
+            const score = Math.max(width / 1.6, height) + 0.1 * (width / 1.6 + height);
+            if (score >= cost) continue;
+            cost = score;
+            best = rows;
+        }
+        return best;
+    }
+
+    function packedRows(levels, isolated, mainSize, shelves, measureRow) {
+        const bySize = (a, b) => mainSize(b) - mainSize(a);
+        const rows = levels.flatMap(level => chunks(level.length > LAYER_LIMIT ? [...level].sort(bySize) : level,
+            shelves * LAYER_LIMIT));
+        const unplaced = [];
+        for (const box of [...isolated].sort(bySize)) {
+            const width = Math.max(0, ...rows.map(measureRow));
+            let best;
+            let cost = Infinity;
+            for (const row of rows) {
+                if (row.length >= LAYER_LIMIT) continue;
+                const growth = Math.max(0, measureRow([...row, box]) - width);
+                const depth = Math.max(0, mainSize(box) - Math.max(...row.map(mainSize)));
+                const score = depth + growth / 2 + measureRow(row) * 0.001;
+                if (score >= cost || score >= mainSize(box)) continue;
+                best = row;
+                cost = score;
+            }
+            if (best) best.push(box);
+            else unplaced.push(box);
+        }
+        return {rows, unplaced};
     }
 
     function sweep(rows, forward) {
@@ -388,18 +424,37 @@
         }
     }
 
-    function arrange(container, measure, right, minimum = {}) {
+    function routeStep(lanes, spacing) {
+        return Math.max(1, Math.min(spacing, 48 / Math.max(1, lanes)));
+    }
+
+    function arrange(container, measure, right) {
         const crossSize = box => right ? box.height : box.width;
         const mainSize = box => right ? box.width : box.height;
         const {levels, isolated} = assignLayers(container.children, container.joins);
-        const bySize = (a, b) => mainSize(b) - mainSize(a);
-        const rows = [...levels.flatMap(level => chunks(level.length > LAYER_LIMIT ? level.sort(bySize) : level, LAYER_LIMIT)),
-            ...isolatedRows(isolated.sort(bySize), right)]
-            .map((row, index) => row.map(box => {
-                const item = {box, row: index, previous: [], next: []};
-                box.item = item;
-                return item;
-            }));
+        const measureRow = row => row.reduce((size, box) => size + crossSize(box) + ITEM_GAP, 0) +
+            ITEM_GAP * Math.max(0, Math.ceil(row.length / LAYER_LIMIT) - 1);
+        let packing;
+        let cost = Infinity;
+        const maxShelves = Math.max(1, ...levels.map(level => Math.ceil(level.length / LAYER_LIMIT)));
+        for (let shelves = 1; shelves <= maxShelves; shelves++) {
+            const {rows, unplaced} = packedRows(levels, isolated, mainSize, shelves, measureRow);
+            const candidate = [...rows, ...isolatedRows([...unplaced].sort((a, b) => mainSize(b) - mainSize(a)), right)];
+            const cross = Math.max(0, ...candidate.map(measureRow));
+            const main = candidate.reduce((size, row) => size + Math.max(...row.map(mainSize)) +
+                SHELF_STEP * Math.ceil(row.length / LAYER_LIMIT), 0);
+            const width = right ? main : cross;
+            const height = right ? cross : main;
+            const score = Math.max(width / 1.25, height) + 0.15 * (width / 1.25 + height);
+            if (score >= cost) continue;
+            cost = score;
+            packing = candidate;
+        }
+        const rows = packing.map((row, index) => row.map(box => {
+            const item = {box, row: index, previous: [], next: []};
+            box.item = item;
+            return item;
+        }));
         const gaps = Array.from({length: rows.length + 1}, () => []);
         const longConnections = [];
         for (const join of container.joins) {
@@ -446,27 +501,33 @@
         for (let pass = 0; pass < 4; pass++) sweep(rows, pass % 2 === 0);
         for (const [index, row] of rows.entries()) rows[index] = row.filter(item => !item.orderingOnly);
 
-        const sizeOfRow = row => row.reduce((size, item) => size + (item.box ? crossSize(item.box) : 0), 0) +
-            Math.max(0, row.length - 1) * ITEM_GAP;
+        const sizeOfRow = row => measureRow(row.flatMap(item => item.box ? [item.box] : [])) +
+            (row.filter(item => !item.box).length - 1) * ITEM_GAP;
         const isRoot = container.id === null;
         const titleWidth = isRoot ? 0 : Math.ceil(measure(container.name, "meta") * 1.18) + 26;
         container.tabWidth = Math.max(96, titleWidth);
-        const minimumWidth = isRoot ? 1 : Math.max(176, Math.min(360, titleWidth + 32), minimum.width ?? 0);
-        const minimumHeight = isRoot ? 1 : Math.max(98, minimum.height ?? 0);
+        const minimumWidth = isRoot ? 1 : Math.max(176, Math.min(360, titleWidth + 32));
+        const minimumHeight = isRoot ? 1 : 98;
         const crossStart = !isRoot && right ? 56 : 18;
         const mainStart = !isRoot && !right ? 56 : 18;
-        const boundarySpace = container.branches.length ? 16 + container.branches.length * BOUNDARY_STEP : 0;
+        const boundaryStep = routeStep(container.branches.length, BOUNDARY_STEP);
+        const boundarySpace = container.branches.length ? 16 + container.branches.length * boundaryStep : 0;
         const breadth = Math.max(
             (right ? minimumHeight : minimumWidth) - crossStart - 18 - 2 * boundarySpace,
             0, ...rows.map(sizeOfRow)
         );
         const gutterLanes = spread(longConnections, 1);
         const gutterStart = crossStart + boundarySpace + breadth;
-        const gutterSpace = gutterLanes ? 12 + gutterLanes * TRACK_STEP : 0;
+        const gutterStep = routeStep(gutterLanes, TRACK_STEP);
+        const gutterSpace = gutterLanes ? 12 + gutterLanes * gutterStep : 0;
         for (const row of rows) {
             let cross = crossStart + boundarySpace + (breadth - sizeOfRow(row)) / 2;
+            let boxes = 0;
             for (const item of row) {
+                if (item.box && boxes && boxes % LAYER_LIMIT === 0) cross += ITEM_GAP;
                 item.cross = cross;
+                item.offset = Math.floor(boxes / LAYER_LIMIT) * SHELF_STEP;
+                if (item.box) boxes++;
                 cross += (item.box ? crossSize(item.box) : 0) + ITEM_GAP;
             }
         }
@@ -475,7 +536,7 @@
         for (const join of container.joins) {
             let cross = join.departure.cross;
             for (const [index, track] of join.tracks.entries()) {
-                const intermediate = join.gutter ? gutterStart + 6 + join.gutter.lane * TRACK_STEP : track.dummy?.cross;
+                const intermediate = join.gutter ? gutterStart + 6 + join.gutter.lane * gutterStep : track.dummy?.cross;
                 const next = index < join.tracks.length - 1 ? intermediate : join.arrival.cross;
                 track.start = Math.min(cross, next);
                 track.end = Math.max(cross, next);
@@ -492,8 +553,9 @@
         function placeGap(index) {
             const tracks = gaps[index];
             const lanes = spread(tracks, 6);
-            for (const track of tracks) track.main = main + 18 + track.lane * TRACK_STEP;
-            main += lanes ? 36 + (lanes - 1) * TRACK_STEP : 20;
+            const step = routeStep(lanes, TRACK_STEP);
+            for (const track of tracks) track.main = main + 18 + track.lane * step;
+            main += lanes ? 36 + (lanes - 1) * step : 20;
         }
 
         if (rows.length) {
@@ -501,11 +563,11 @@
                 placeGap(index);
                 let thickest = 0;
                 for (const item of row) {
-                    item.main = main;
+                    item.main = main + item.offset;
                     if (item.box) {
                         const box = item.box;
-                        box.local = right ? {x: main, y: item.cross} : {x: item.cross, y: main};
-                        thickest = Math.max(thickest, mainSize(box));
+                        box.local = right ? {x: item.main, y: item.cross} : {x: item.cross, y: item.main};
+                        thickest = Math.max(thickest, mainSize(box) + item.offset);
                     }
                 }
                 main += thickest;
@@ -517,13 +579,34 @@
         container.width = right ? length : width;
         container.height = right ? width : length;
         container.tabWidth = Math.min(container.tabWidth, container.width);
-        container.plan = {right, rows, gaps, crossStart, mainStart};
+        container.plan = {right, rows, gaps, crossStart, mainStart, boundaryStep};
     }
 
-    function unused(value, used, step) {
-        while (used.has(value)) value += step;
-        used.add(value);
-        return value;
+    function widestTrack(preferred, start, end, gaps) {
+        const occupied = [...new Set(gaps.flatMap(gap => [...gap]))].sort((a, b) => a - b);
+        if (!occupied.length) return preferred;
+        let best = preferred;
+        let clearance = -Infinity;
+        for (let index = 0; index <= occupied.length; index++) {
+            const left = occupied[index - 1] ?? -Infinity;
+            const right = occupied[index] ?? Infinity;
+            if (right < start || left > end) continue;
+            const middle = !index ? start : index === occupied.length ? end : (left + right) / 2;
+            const candidate = Math.max(start, Math.min(end, middle));
+            const distance = Math.min(candidate - left, right - candidate);
+            if (distance < clearance || distance === clearance &&
+                Math.abs(candidate - preferred) >= Math.abs(best - preferred)) continue;
+            best = candidate;
+            clearance = distance;
+        }
+        return best;
+    }
+
+    function boundaryTrack(preferred, used) {
+        const position = [...used].some(value => Math.abs(value - preferred) < 1) ?
+            widestTrack(preferred, preferred - 0.5, preferred + 0.5, [used]) : preferred;
+        used.add(position);
+        return position;
     }
 
     function crossTrack(preferred, start, end, gaps) {
@@ -532,18 +615,18 @@
             for (const index of offset ? [lane - offset, lane + offset] : [lane]) {
                 const position = index * PORT_STEP;
                 if (position < start || position > end || gaps.some(gap => gap.has(position))) continue;
+                if (gaps.some(gap => [...gap].some(other => Math.abs(other - position) < PORT_STEP))) continue;
                 for (const gap of gaps) gap.add(position);
                 return position;
             }
         }
-        let position = preferred;
-        while (gaps.some(gap => gap.has(position))) position += 0.00001;
+        const position = widestTrack(preferred, start, end, gaps);
         for (const gap of gaps) gap.add(position);
         return position;
     }
 
     function route(container) {
-        const {right, rows, gaps, crossStart, mainStart} = container.plan;
+        const {right, rows, gaps, crossStart, mainStart, boundaryStep} = container.plan;
         const origin = right ? [container.y, container.x] : [container.x, container.y];
         const point = (cross, main) => right ?
             {x: origin[1] + main, y: origin[0] + cross} : {x: origin[0] + cross, y: origin[1] + main};
@@ -564,7 +647,6 @@
             const mainPosition = length * (index + 1) / (container.branches.length + 1);
             const boundary = branch.outer?.point ??
                 point(breadth, crossTrack(mainPosition, 8, length - 8, [farSide]));
-            branch.boundary = boundary;
             const [cross, main] = coordinates(boundary);
             const side = cross < 0.000001 ? -1 : (cross > breadth - 0.000001 ? 1 : 0);
             if (side) usedMain.add(main);
@@ -574,7 +656,7 @@
 
         const gapPositions = new Map();
         for (const track of gaps.flat()) {
-            if (!gapPositions.has(track.main)) gapPositions.set(track.main, unused(track.main, usedMain, 0.125));
+            if (!gapPositions.has(track.main)) gapPositions.set(track.main, boundaryTrack(track.main, usedMain));
             track.main = gapPositions.get(track.main);
         }
         for (const item of rows.flat()) {
@@ -602,16 +684,15 @@
 
         for (const [index, entry] of exterior.entries()) {
             const {branch, boundary, cross, main, side} = entry;
-            const gutter = unused(side < 0 ? crossStart + 8 + index * BOUNDARY_STEP :
-                breadth - 26 - index * BOUNDARY_STEP,
-                usedCross, 0.00001);
+            const gutter = boundaryTrack(side < 0 ? crossStart + 8 + index * boundaryStep :
+                breadth - 26 - index * boundaryStep, usedCross);
             const track = branch.track.main;
             const points = [branch.inner.point, point(branch.inner.cross, track), point(gutter, track)];
             if (side) points.push(point(gutter, main));
             else {
-                const perimeter = unused(
-                    main < length / 2 ? mainStart + 8 + index * BOUNDARY_STEP :
-                        length - 26 - index * BOUNDARY_STEP, usedMain, 0.125);
+                const perimeter = boundaryTrack(
+                    main < length / 2 ? mainStart + 8 + index * boundaryStep :
+                        length - 26 - index * boundaryStep, usedMain);
                 points.push(point(gutter, perimeter), point(cross, perimeter));
             }
             points.push(boundary);
@@ -630,13 +711,7 @@
         const to = edge.arms[1].flatMap(branch => [...branch.points].reverse());
         const points = [...from, ...(edge.join?.points ?? []), ...to].filter((point, index, all) =>
             index === 0 || point.x !== all[index - 1].x || point.y !== all[index - 1].y);
-        const portals = edge.arms.map((arm, side) => arm.filter(branch => branch.outer).map(branch => ({
-            id: branch.outer.box.id,
-            index: points.findIndex(point => point.x === branch.boundary.x && point.y === branch.boundary.y)
-        })).filter(portal => portal.index >= 0).sort((a, b) => side ? a.index - b.index : b.index - a.index));
-        return {
-            ...edge.record, from: edge.from.id, to: edge.to.id, points, portals
-        };
+        return {...edge.record, from: edge.from.id, to: edge.to.id, points};
     }
 
     function layout(model, measure, config = {}) {
@@ -656,17 +731,6 @@
             const directions = overlay.layout?.packages ?? {};
             const direction = (box !== root && Object.hasOwn(directions, box.id) ? directions[box.id]?.direction : null)
                 ?? overlay.layout?.direction;
-            if (box === root) {
-                const width = Math.max(0, ...box.children.map(child => child.width));
-                const height = Math.max(0, ...box.children.map(child => child.height));
-                for (const child of box.children) {
-                    if (!child.children || width < 3000 && height < 5000) continue;
-                    const minimum = {width: Math.ceil(width / 10), height: Math.ceil(height / 24)};
-                    if (child.width < minimum.width || child.height < minimum.height) {
-                        arrange(child, measure, child.plan.right, minimum);
-                    }
-                }
-            }
             arrange(box, measure, direction === "right");
             return box.classCount;
         }
